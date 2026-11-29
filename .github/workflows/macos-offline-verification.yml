@@ -1,0 +1,91 @@
+name: macOS Offline Field Use verification
+
+# Evidence on an installer that already exists. Request one run by including
+# [verify macOS offline] in the tip commit. The job builds, signs and
+# publishes nothing: it downloads the installer artifact by ID from its build
+# run, checks the DMG's SHA-256, and runs that exact packaged app from the
+# mounted DMG under a process-attributed network observer, after calibrating
+# the observer with synthetic control traffic. See
+# tools/offline-verification/README.md. Actions are pinned to the same full
+# commit SHAs as the other workflows (packaging/SUPPLY_CHAIN.md).
+on:
+  push:
+    branches:
+      - claude/ui-preview-field-console
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: contains(github.event.head_commit.message, '[verify macOS offline]')
+    name: Packaged app in Offline Field Use, under an observer
+    runs-on: macos-26
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read            # download the installer artifact of the build run
+    env:
+      BUILD_RUN_ID: "46233742172"
+      INSTALLER_ARTIFACT_ID: "15299533712"
+      EXPECTED_COMMIT: 2aa3d3d0aac2bdc4fd76662b000bbd8a986dfb4b
+      EXPECTED_DMG_SHA256: fa2f85eaf94e546e62455a2e9a0837a77a5de306ea110257c6fe5c1e5876f0b1
+      EVIDENCE: ${{ github.workspace }}/offline-evidence
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the installer by ID and verify the DMG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]] || { echo "::error::an Apple Silicon runner is required"; exit 1; }
+          tools/offline-verification/fetch_installer.sh
+
+      - name: Start the observers and calibrate them
+        run: |
+          tools/offline-verification/run.sh start
+          tools/offline-verification/run.sh calibrate
+
+      - name: Packaged app scenarios
+        run: tools/offline-verification/run.sh scenarios
+
+      - name: Analyse (before the network outage)
+        if: always()
+        run: python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw"
+
+      - name: Upload the evidence so far
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: offline-verification-before-outage
+          path: offline-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Network loss and return while the app runs
+        continue-on-error: true
+        timeout-minutes: 15
+        run: tools/offline-verification/run.sh outage
+
+      - name: Stop the observers and analyse
+        if: always()
+        run: |
+          tools/offline-verification/run.sh stop
+          python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw"
+          hdiutil detach "$RUNNER_TEMP/dmg" || true
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: offline-verification-evidence
+          path: offline-evidence/
+          if-no-files-found: warn
+          retention-days: 30

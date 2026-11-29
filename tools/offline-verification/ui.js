@@ -1,0 +1,89 @@
+// Drive the packaged BabelFishR window through macOS accessibility (System
+// Events), as an operator's clicks would. Run with:
+//   osascript -l JavaScript ui.js PID dump
+//   osascript -l JavaScript ui.js PID press PATTERN [SECONDS] [ACTIONS]
+//   osascript -l JavaScript ui.js PID keys DOWN_COUNT     (arrow down N, Return)
+//   osascript -l JavaScript ui.js PID find PATTERN
+// PATTERN is a case-insensitive regular expression matched against each
+// element's name, title, description and value. Every line printed is
+// evidence: what was found, what was pressed, or why not. ACTIONS is a
+// comma-separated preference (default AXPress,AXShowMenu,AXPick). A press
+// that opens a Qt menu or dialog may not return until it closes, so the
+// caller runs this with its own time limit. Exit status 1
+// (an exception) when the element was not found or the action failed - for
+// example when this process may not use accessibility on this machine.
+
+function attr(el, name) {
+    try { const v = el[name](); return v === null || v === undefined ? "" : String(v); }
+    catch (e) { return ""; }
+}
+
+function describe(el) {
+    return [attr(el, "role"), attr(el, "name"), attr(el, "title"),
+            attr(el, "description"), attr(el, "value")].join(" | ");
+}
+
+function elements(proc) {
+    let all = [];
+    try { all = proc.entireContents(); } catch (e) { all = []; }
+    if (all.length) return all;
+    proc.windows().forEach(w => { all.push(w); all = all.concat(w.entireContents()); });
+    return all;
+}
+
+function find(proc, pattern) {
+    const re = new RegExp(pattern, "i");
+    return elements(proc).filter(el => ["name", "title", "description", "value"]
+        .some(k => re.test(attr(el, k))));
+}
+
+function press(el, order) {
+    const names = el.actions().map(a => attr(a, "name"));
+    for (const wanted of order) {
+        if (names.indexOf(wanted) >= 0) {
+            el.actions.byName(wanted).perform();
+            return wanted;
+        }
+    }
+    el.click();
+    return "click";
+}
+
+function run(argv) {
+    const pid = parseInt(argv[0], 10), command = argv[1];
+    const se = Application("System Events");
+    const matches = se.processes.whose({unixId: pid});
+    if (matches.length === 0) throw new Error("no process with pid " + pid);
+    const proc = matches[0];
+    if (command === "dump") {
+        const out = ["windows: " + proc.windows().map(w => attr(w, "name")).join(" ; ")];
+        elements(proc).forEach(el => out.push(describe(el)));
+        return out.join("\n");
+    }
+    if (command === "find") {
+        return find(proc, argv[2]).map(describe).join("\n");
+    }
+    if (command === "keys") {
+        se.processes.whose({unixId: pid})[0].frontmost = true;
+        for (let i = 0; i < parseInt(argv[2], 10); i++) { se.keyCode(125); delay(0.2); }
+        se.keyCode(36);
+        return "pressed Down x" + argv[2] + " and Return";
+    }
+    if (command === "press") {
+        const until = Date.now() + 1000 * parseFloat(argv[3] || "15");
+        while (true) {
+            const found = find(proc, argv[2]).filter(el =>
+                /button|menuitem|checkbox|radio/i.test(attr(el, "role")));
+            if (found.length) {
+                const order = (argv[4] || "AXPress,AXShowMenu,AXPick").split(",");
+                console.log("pressing: " + describe(found[0]) + " ; actions: " +
+                            found[0].actions().map(a => attr(a, "name")).join(","));
+                const how = press(found[0], order);
+                return "pressed (" + how + "): " + describe(found[0]);
+            }
+            if (Date.now() > until) throw new Error("nothing to press matches /" + argv[2] + "/");
+            delay(0.5);
+        }
+    }
+    throw new Error("unknown command " + command);
+}

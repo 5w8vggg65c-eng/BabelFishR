@@ -1,0 +1,323 @@
+#!/bin/bash
+# Packaged Offline Field Use verification on a disposable macOS runner.
+#
+#   run.sh start      build the calibration programs, start the observers
+#   run.sh calibrate  synthetic attempts from bfrcal-ctl and a named child
+#   run.sh scenarios  the packaged app: offline startup and idle, missing and
+#                     cached models, export, a download cancelled by the
+#                     switch to Offline Field Use (left running)
+#   run.sh outage     the network interface down and up while that app runs
+#   run.sh stop       stop the observers
+#
+# Observers (raw output stays on the runner, in $RUNNER_TEMP/offline-raw; the
+# analysis keeps only what concerns the test's own processes):
+#   tcpdump on pktap with per-packet process metadata (-k), every interface;
+#   mDNSResponder's unified log (DNS and Bonjour requests name their client);
+#   a process table every second (the app's helpers are its descendants).
+# Every step writes what it did and when (timeline.tsv, plus a marker
+# datagram from a process named bfrcal-mark, so the capture carries the same
+# boundaries). A failing step is recorded and the run goes on.
+set -u
+H="$(cd "$(dirname "$0")" && pwd)"
+EVID="${EVIDENCE:?}"
+RAW="$RUNNER_TEMP/offline-raw"
+CAL="$RUNNER_TEMP/bfrcal"
+PROFILES="$RUNNER_TEMP/profiles"
+EXE="${APP:?}/Contents/MacOS/BabelFishR"
+STATE="$EVID/state.env"
+mkdir -p "$EVID" "$RAW" "$CAL" "$PROFILES"
+
+now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
+say() { printf '%s %s\n' "$(now)" "$*" | tee -a "$EVID/run-log.txt"; }
+mark() {
+  printf '%s\t%s\n' "$(now)" "$1" >> "$EVID/timeline.tsv"
+  "$CAL/bfrcal-mark" udp 192.0.2.1 9 "MARK $1" >/dev/null 2>&1 || true
+  say "MARK $1"
+}
+remember() { echo "$1=$2" >> "$STATE"; }
+
+# --- the packaged app ----------------------------------------------------------
+profile() {   # profile NAME MODE: a disposable profile, setup marked complete
+  export BABELFISHR_HOME="$PROFILES/$1"
+  mkdir -p "$BABELFISHR_HOME"
+  app_cli "profile-$1" mode --set "$2"
+  sed -i '' '/^\[setup\]/,/^\[/ s/^completed = false/completed = true/' \
+    "$BABELFISHR_HOME/settings.toml"
+  grep -nE '^mode =|^completed =' "$BABELFISHR_HOME/settings.toml" \
+    >> "$EVID/cli-profile-$1.txt" 2>&1
+}
+
+app_cli() {   # app_cli LABEL ARGS...: the packaged executable, recorded
+  local label="$1"; shift
+  mark "cli-start $label"
+  ( cd "$PROFILES" && exec "$EXE" "$@" ) > "$EVID/cli-$label.txt" 2>&1 &
+  local pid=$!
+  echo "$pid cli-$label $BABELFISHR_HOME" >> "$EVID/app-pids.txt"
+  wait "$pid"
+  local rc=$?
+  echo "exit status $rc" >> "$EVID/cli-$label.txt"
+  mark "cli-end $label rc=$rc"
+  return $rc
+}
+
+gui_start() {   # gui_start LABEL: the packaged app's window, in the background
+  ( cd "$PROFILES" && exec "$EXE" ) > "$EVID/gui-$1.txt" 2>&1 &
+  GUI_PID=$!
+  echo "$GUI_PID gui-$1 $BABELFISHR_HOME" >> "$EVID/app-pids.txt"
+  remember GUI_PID "$GUI_PID"
+  remember GUI_PROFILE "$BABELFISHR_HOME"
+  mark "gui-start $1 pid=$GUI_PID"
+}
+
+gui_stop() {
+  [ -n "${GUI_PID:-}" ] || return 0
+  kill -TERM "$GUI_PID" 2>/dev/null
+  for _ in $(seq 1 20); do kill -0 "$GUI_PID" 2>/dev/null || break; sleep 1; done
+  kill -KILL "$GUI_PID" 2>/dev/null
+  mark "gui-stop pid=$GUI_PID"
+  GUI_PID=""
+}
+
+ui() {   # ui LABEL SECONDS COMMAND ARGS...: accessibility, with a time limit
+  local label="$1" limit="$2"; shift 2
+  osascript -l JavaScript "$H/ui.js" "$GUI_PID" "$@" > "$EVID/ui-$label.txt" 2>&1 &
+  local pid=$!
+  ( sleep "$limit"; kill "$pid" 2>/dev/null ) &
+  local guard=$!
+  wait "$pid"; local rc=$?
+  kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
+  echo "exit status $rc" >> "$EVID/ui-$label.txt"
+  say "ui $label: rc=$rc $(head -c 300 "$EVID/ui-$label.txt" | tr '\n' ' ')"
+  return $rc
+}
+
+ui_async() {   # ui_async LABEL COMMAND ARGS...: a press that may open a menu/dialog
+  local label="$1"; shift
+  osascript -l JavaScript "$H/ui.js" "$GUI_PID" "$@" > "$EVID/ui-$label.txt" 2>&1 &
+  local pid=$!
+  ( sleep 60; kill "$pid" 2>/dev/null ) &
+  say "ui $label started (pid $pid)"
+}
+
+shot() {
+  screencapture -x "$EVID/screen-$1.png" > "$EVID/screen-$1.txt" 2>&1
+  echo "exit status $?" >> "$EVID/screen-$1.txt"
+}
+
+folder_kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0}'; }
+
+wait_growth() {   # wait_growth FOLDER SECONDS: until 1 MB more is in FOLDER
+  local start; start=$(folder_kb "$1"); start=${start:-0}
+  for _ in $(seq 1 "$2"); do
+    sleep 1
+    [ "$(folder_kb "$1")" -gt $((start + 1024)) ] && return 0
+  done
+  return 1
+}
+
+saved_mode() { grep -m1 -E '^mode = ' "$BABELFISHR_HOME/settings.toml" 2>/dev/null; }
+
+# --- phases --------------------------------------------------------------------
+start() {
+  : > "$STATE"
+  clang -O2 -Wall -o "$CAL/bfrcal-ctl" "$H/bfrcal.c"
+  cp "$CAL/bfrcal-ctl" "$CAL/bfrcal-child"
+  cp "$CAL/bfrcal-ctl" "$CAL/bfrcal-mark"
+  local iface
+  iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
+  remember IFACE "$iface"
+  {
+    sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.model 2>/dev/null
+    echo "runner: ${RUNNER_NAME:-} ${ImageOS:-} ${ImageVersion:-}"
+    echo "default route interface: $iface"; ifconfig "$iface" | grep -E 'inet |status'
+    tcpdump --version 2>&1 | head -2
+    echo "observer: tcpdump -n -tt -l -i pktap,all -k; log stream (mDNSResponder); ps -axo every 1 s"
+  } > "$EVID/environment.txt" 2>&1
+  sudo -n tcpdump -n -tt -l -i pktap,all -k > "$RAW/packets.txt" 2> "$RAW/tcpdump.err" &
+  sleep 3
+  if ! pgrep -x tcpdump > /dev/null; then
+    echo "pktap,all refused; trying pktap" >> "$EVID/environment.txt"
+    sudo -n tcpdump -n -tt -l -i pktap -k > "$RAW/packets.txt" 2>> "$RAW/tcpdump.err" &
+    sleep 3
+  fi
+  head -5 "$RAW/tcpdump.err" | sed 's/^/tcpdump: /' >> "$EVID/environment.txt"
+  pgrep -x tcpdump > /dev/null && echo "tcpdump running" >> "$EVID/environment.txt" \
+    || echo "TCPDUMP NOT RUNNING" >> "$EVID/environment.txt"
+  sudo -n log stream --style syslog --info --debug \
+    --predicate 'process == "mDNSResponder"' > "$RAW/mdns.log" 2>&1 &
+  ( while :; do t=$(now); ps -axo pid=,ppid=,comm= | sed "s|^|$t |"; sleep 1; done ) \
+    > "$RAW/procs.log" 2>&1 &
+  remember PS_LOOP "$!"
+  sleep 2
+  mark "observers-started"
+}
+
+calibrate() {
+  mark "calibration-start (the runner's network is up)"
+  local n=0
+  cal() {   # cal WHAT COMMAND...: one synthetic attempt, between two marks
+    n=$((n + 1))
+    mark "cal-$n-start $1"
+    local what="$1"; shift
+    "$@" > "$EVID/calibration-$n-$what.txt" 2>&1
+    echo "exit status $?" >> "$EVID/calibration-$n-$what.txt"
+    sleep 3
+    mark "cal-$n-end $what"
+  }
+  cal dns-resolves "$CAL/bfrcal-ctl" dns example.com
+  cal dns-nxdomain "$CAL/bfrcal-ctl" dns "bfrcal-nx-$RANDOM$RANDOM.example.com"
+  cal tcp-connects "$CAL/bfrcal-ctl" tcp example.com 80 5000
+  cal tcp-unanswered-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 192.0.2.1 9 3000
+  cal udp-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" udp 192.0.2.1 9 bfrcal-calibration
+  cal dns-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" dns example.org
+  cal mdns-query "$CAL/bfrcal-ctl" mcast
+  cal bonjour-register-by-child "$CAL/bfrcal-ctl" spawn 6 /usr/bin/dns-sd -R bfrcal-calibration _bfrcal._tcp local 9
+  mark "calibration-end"
+}
+
+scenarios() {
+  # S1: Offline startup and idle, the window up, no model in the profile.
+  profile offline-missing field-offline
+  mark "S1-start offline startup and idle (window, model missing)"
+  gui_start s1
+  sleep 20
+  ui s1-startup 60 dump
+  shot s1-startup
+  sleep 45
+  mark "S1-end"
+  gui_stop
+
+  # S2: processing with the model missing, and a model without its tokenizer.
+  mark "S2-start processing, model missing (offline)"
+  app_cli fixture selftest --workdir "$PROFILES/fixture"
+  app_cli replay-missing-model replay "$PROFILES/fixture/selftest.wav" \
+    --name "missing model" --source-language en
+  app_cli tokenizer-missing --selftest-offline-tokenizer
+  mark "S2-end"
+
+  # S3: a pinned model downloaded in Online / Setup (pre-switch), then
+  # processing with it in Offline Field Use. S4: export, offline.
+  profile cached online-setup
+  mark "S3-predownload-start (Online / Setup: the pinned tiny model)"
+  app_cli prepare-tiny prepare-field --asr-model tiny
+  mark "S3-predownload-end"
+  du -sk "$BABELFISHR_HOME/models"/* > "$EVID/cached-models.txt" 2>&1
+  app_cli mode-offline mode --set field-offline
+  mark "S3-offline-start processing with the cached model"
+  app_cli replay-cached-model replay "$PROFILES/fixture/selftest.wav" \
+    --name "cached model" --source-language en
+  app_cli field-check field-check
+  mark "S4-start export (offline)"
+  mkdir -p "$PROFILES/exports"
+  app_cli export-bundle export --format bundle --zip --output "$PROFILES/exports/bundle"
+  app_cli export-markdown export --format md --output "$PROFILES/exports/transcript.md"
+  ls -la "$PROFILES/exports" > "$EVID/exports-listing.txt" 2>&1
+  mark "S4-end"
+
+  # S5: in the window, a model download in Online / Setup, then Offline Field
+  # Use chosen while it runs. The app is left running for the outage.
+  profile switching online-setup
+  mark "S5-start window in Online / Setup"
+  gui_start s5
+  sleep 20
+  ui s5-before 60 dump
+  ui s5-close-assistant 30 press '^Cancel$' 20 AXPress
+  sleep 3
+  ui_async s5-install-button press 'Install a (Whisper )?speech model' 20 AXPress,AXShowMenu
+  sleep 4
+  ui_async s5-install-item press '^Install Large v3 turbo' 20 AXPress
+  sleep 4
+  ui s5-confirm 40 press '^Download$' 20 AXPress
+  if wait_growth "$BABELFISHR_HOME/models" 90; then
+    mark "S5-predownload-active (bytes arriving)"
+    sleep 5
+    ui s5-downloading 60 dump
+    mark "S5-switch-offline-chosen"
+    ui_async s5-mode-button press '^Operating mode' 20 AXShowMenu,AXPress
+    sleep 4
+    ui_async s5-mode-item press '^OFFLINE FIELD USE$' 20 AXPress
+    mark "S5-switch-offline-clicked"
+    for _ in $(seq 1 90); do
+      saved_mode | grep -q field-offline && break
+      sleep 1
+    done
+    if saved_mode | grep -q field-offline; then
+      mark "S5-offline-saved"
+    else
+      mark "S5-offline-NOT-saved"
+    fi
+  else
+    mark "S5-download-NOT-started"
+  fi
+  sleep 10
+  ui s5-after 60 dump
+  shot s5-after
+  echo "models folder after: $(folder_kb "$BABELFISHR_HOME/models") KB" >> "$EVID/run-log.txt"
+  sleep 45
+  echo "models folder 45 s later: $(folder_kb "$BABELFISHR_HOME/models") KB" >> "$EVID/run-log.txt"
+  saved_mode >> "$EVID/run-log.txt"
+  mark "S5-end (window left running)"
+}
+
+control() {   # control LABEL: the control process tries DNS and a connection
+  "$CAL/bfrcal-ctl" dns example.com > "$EVID/outage-$1-dns.txt" 2>&1
+  local d=$?
+  "$CAL/bfrcal-ctl" tcp example.com 80 3000 > "$EVID/outage-$1-tcp.txt" 2>&1
+  local t=$?
+  say "control $1: dns rc=$d tcp rc=$t"
+  [ $d -eq 0 ] && [ $t -eq 0 ]
+}
+
+outage() {
+  # shellcheck disable=SC1090
+  . "$STATE"
+  export BABELFISHR_HOME="$GUI_PROFILE"
+  if ! kill -0 "$GUI_PID" 2>/dev/null || ! saved_mode | grep -q field-offline; then
+    say "the S5 window is not running in Offline Field Use; starting one on the offline profile"
+    gui_stop
+    export BABELFISHR_HOME="$PROFILES/offline-missing"
+    gui_start s6
+    sleep 20
+  fi
+  mark "S6-start network loss and return, the app running in Offline Field Use"
+  control before
+  mark "S6-network-down $IFACE"
+  sudo -n ifconfig "$IFACE" down
+  sleep 3
+  ifconfig "$IFACE" | grep -E 'flags|inet ' > "$EVID/outage-interface-down.txt" 2>&1
+  control during-1 && say "UNEXPECTED: the control reached the network while it was down"
+  sleep 25
+  control during-2
+  mark "S6-network-up $IFACE"
+  sudo -n ifconfig "$IFACE" up
+  sudo -n ipconfig set "$IFACE" DHCP
+  for i in $(seq 1 30); do
+    sleep 3
+    control "after-$i" && break
+  done
+  ifconfig "$IFACE" | grep -E 'flags|inet ' > "$EVID/outage-interface-up.txt" 2>&1
+  mark "S6-network-restored"
+  sleep 75
+  ui s6-after 60 dump
+  mark "S6-end"
+  gui_stop
+}
+
+stop() {
+  # shellcheck disable=SC1090
+  . "$STATE" 2>/dev/null
+  mark "observers-stopping"
+  sleep 2
+  sudo -n pkill -INT -x tcpdump
+  sudo -n pkill -f 'log stream --style syslog'
+  [ -n "${PS_LOOP:-}" ] && kill "$PS_LOOP" 2>/dev/null
+  sleep 2
+  cp "$RAW/tcpdump.err" "$EVID/tcpdump-stderr.txt" 2>/dev/null
+  # The app's own logs from the disposable profiles (synthetic data only).
+  for log in "$PROFILES"/*/Logs/babelfishr.log; do
+    [ -f "$log" ] && cp "$log" "$EVID/app-log-$(basename "$(dirname "$(dirname "$log")")").txt"
+  done
+  return 0
+}
+
+"$@"
