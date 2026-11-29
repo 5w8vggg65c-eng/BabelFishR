@@ -4,7 +4,9 @@
 //   osascript -l JavaScript ui.js PID press PATTERN [SECONDS] [ACTIONS]
 //   osascript -l JavaScript ui.js PID keys DOWN_COUNT     (arrow down N, Return)
 //   osascript -l JavaScript ui.js PID find PATTERN
-//   osascript -l JavaScript ui.js PID click PATTERN       (mouse click at its centre)
+//   osascript -l JavaScript ui.js PID where PATTERN       (prints "X Y", its centre)
+//   osascript -l JavaScript ui.js PID cgclick X Y         (a CoreGraphics mouse click)
+//   osascript -l JavaScript ui.js PID escape
 // PATTERN is a case-insensitive regular expression matched against each
 // element's name, title, description and value. Every line printed is
 // evidence: what was found, what was pressed, or why not. ACTIONS is a
@@ -64,14 +66,32 @@ function run(argv) {
     if (command === "find") {
         return find(proc, argv[2]).map(describe).join("\n");
     }
-    if (command === "click") {
+    if (command === "where") {
         const found = find(proc, argv[2]);
-        if (!found.length) throw new Error("nothing to click matches /" + argv[2] + "/");
+        if (!found.length) throw new Error("nothing matches /" + argv[2] + "/");
         if (!proc.frontmost()) { proc.frontmost = true; delay(0.5); }
-        const at = found[0].position(), size = found[0].size();
-        const x = Math.round(at[0] + size[0] / 2), y = Math.round(at[1] + size[1] / 2);
-        se.click({at: [x, y]});
-        return "clicked at " + x + "," + y + ": " + describe(found[0]);
+        let at, size;
+        try { at = found[0].position(); size = found[0].size(); }
+        catch (e) {
+            at = found[0].attributes.byName("AXPosition").value();
+            size = found[0].attributes.byName("AXSize").value();
+        }
+        console.log("element: " + describe(found[0]) + " at " + at + " size " + size);
+        return Math.round(at[0] + size[0] / 2) + " " + Math.round(at[1] + size[1] / 2);
+    }
+    if (command === "cgclick") {
+        ObjC.import("CoreGraphics");
+        const point = {x: parseFloat(argv[2]), y: parseFloat(argv[3])};
+        for (const kind of [$.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
+            const event = $.CGEventCreateMouseEvent($(), kind, point, $.kCGMouseButtonLeft);
+            $.CGEventPost($.kCGHIDEventTap, event);
+            delay(0.08);
+        }
+        return "posted a mouse click at " + argv[2] + "," + argv[3];
+    }
+    if (command === "escape") {
+        se.keyCode(53);
+        return "pressed Escape";
     }
     if (command === "keys") {
         // Keys go to the frontmost application: say which one that was, and

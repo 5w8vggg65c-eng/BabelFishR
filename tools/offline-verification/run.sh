@@ -119,14 +119,49 @@ ui_async() {   # ui_async LABEL COMMAND ARGS...: a press that may open a menu/di
   say "ui $label started (pid $pid)"
 }
 
-choose_from_menu() {   # LABEL BUTTON_PATTERN POSITION: click it open, then keys
-  # A mouse click opens a Qt pop-up menu reliably (accessibility's
-  # AXShowMenu did not, and the pop-up's items are not exposed); the entry is
-  # then chosen with the keyboard: Down to its position, Return.
-  ui "$1-click" 30 click "$2"
-  sleep 2
-  ui "$1-keys" 20 keys "$3"
-  sleep 2
+choose_from_menu() {   # LABEL BUTTON_PATTERN POSITION CHECK MARK
+  # Open a Qt pop-up menu and choose its POSITION-th entry with the keyboard
+  # (the pop-up's entries are not exposed to accessibility). Opening is tried
+  # by an AppleScript click at the button's centre, a CoreGraphics click, and
+  # accessibility's AXShowMenu, in turn, until the shell function CHECK says
+  # the choice took effect; Escape closes anything left open in between.
+  local label="$1" pattern="$2" position="$3" check="$4" marked="$5" xy x y method
+  ui "$label-where" 30 where "$pattern" || return 1
+  xy="$(grep -E '^[0-9]+ [0-9]+$' "$EVID/ui-$label-where.txt" | tail -1)"
+  x="${xy% *}"; y="${xy#* }"
+  for method in applescript cgevent axshowmenu; do
+    case "$method" in
+      applescript)
+        osascript -e "tell application \"System Events\" to click at {$x, $y}" \
+          > "$EVID/ui-$label-$method.txt" 2>&1
+        echo "exit status $?" >> "$EVID/ui-$label-$method.txt" ;;
+      cgevent) ui "$label-$method" 20 cgclick "$x" "$y" ;;
+      axshowmenu) ui_async "$label-$method" press "$pattern" 20 AXShowMenu,AXPress ;;
+    esac
+    sleep 2
+    ui "$label-$method-keys" 20 keys "$position"
+    mark "$marked via $method"
+    if "$check"; then
+      say "menu $label: the choice took effect after opening it by $method"
+      return 0
+    fi
+    ui "$label-$method-escape" 10 escape
+    sleep 1
+  done
+  return 1
+}
+
+download_dialog_shown() {
+  ui s5-dialog-check 30 find '^Download$'
+  grep -q 'Download' "$EVID/ui-s5-dialog-check.txt"
+}
+
+offline_requested() {   # the switch shows in the saved settings within 45 s
+  for _ in $(seq 1 45); do
+    saved_mode | grep -q field-offline && return 0
+    sleep 1
+  done
+  return 1
 }
 
 shot() {
@@ -270,11 +305,11 @@ scenarios() {
   ui s5-before 60 dump
   ui s5-close-assistant 30 press '^Cancel$' 20 AXPress
   sleep 3
-  # Large v3 turbo is the sixth entry (none installed: tiny, base, small,
-  # medium, large-v3, large-v3-turbo). The menu item is pressed through
-  # accessibility when the pop-up exposes it, otherwise chosen with the
-  # keyboard (Down x6, Return) as an operator could.
-  choose_from_menu s5-install '^Install a (Whisper )?speech model' 6
+  # Large v3 (3.1 GB, so the download is still running at the switch) is the
+  # fifth entry (none installed: tiny, base, small, medium, large-v3,
+  # large-v3-turbo).
+  choose_from_menu s5-install '^Install a (Whisper )?speech model' 5 download_dialog_shown \
+    "S5-install-chosen"
   # The confirmation's press may not return until the download is under way.
   ui_async s5-confirm press '^Download$' 20 AXPress
   if wait_app_traffic "$GUI_PID" 120; then
@@ -282,14 +317,9 @@ scenarios() {
     killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting
     sleep 5
     mark "S5-switch-offline-chosen"
-    # OFFLINE FIELD USE is the first entry of the mode menu: open it and
-    # choose with the keyboard at once, while the download runs.
-    choose_from_menu s5-mode '^Operating mode' 1
-    mark "S5-switch-offline-clicked"
-    for _ in $(seq 1 90); do
-      saved_mode | grep -q field-offline && break
-      sleep 1
-    done
+    # OFFLINE FIELD USE is the first entry of the mode menu, chosen while the
+    # download runs; each attempt is marked "S5-switch-offline-clicked".
+    choose_from_menu s5-mode '^Operating mode' 1 offline_requested "S5-switch-offline-clicked"
     if saved_mode | grep -q field-offline; then
       mark "S5-offline-saved"
     else

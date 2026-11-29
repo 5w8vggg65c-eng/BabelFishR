@@ -100,7 +100,7 @@ def mark_time(prefix):
 
 
 #: Phases in which the packaged app may use the network (Online / Setup).
-ONLINE = ("S3-predownload-start", "S5-start", "S5-predownload-active",
+ONLINE = ("S3-predownload-start", "S5-start", "S5-install-chosen", "S5-predownload-active",
           "S5-switch-offline-chosen")
 TRANSITION = ("S5-switch-offline-clicked",)
 
