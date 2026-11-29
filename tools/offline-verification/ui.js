@@ -7,6 +7,8 @@
 //   osascript -l JavaScript ui.js PID where PATTERN       (prints "X Y", its centre)
 //   osascript -l JavaScript ui.js PID cgclick X Y         (a CoreGraphics mouse click)
 //   osascript -l JavaScript ui.js PID escape
+//   osascript -l JavaScript ui.js PID windows             (window titles: quick)
+//   osascript -l JavaScript ui.js PID press-in WINDOW BUTTON [ACTIONS]  (search one window)
 // PATTERN is a case-insensitive regular expression matched against each
 // element's name, title, description and value. Every line printed is
 // evidence: what was found, what was pressed, or why not. ACTIONS is a
@@ -88,6 +90,20 @@ function run(argv) {
             delay(0.08);
         }
         return "posted a mouse click at " + argv[2] + "," + argv[3];
+    }
+    if (command === "windows") {      // "title | subrole" for each window
+        return proc.windows().map(w => attr(w, "name") + " | " + attr(w, "subrole")).join("\n");
+    }
+    if (command === "press-in") {
+        const wre = new RegExp(argv[2], "i"), bre = new RegExp(argv[3], "i");
+        const win = proc.windows().filter(w =>
+            wre.test(attr(w, "name") + " | " + attr(w, "subrole")))[0];
+        if (!win) throw new Error("no window matches /" + argv[2] + "/");
+        const button = win.entireContents().filter(el => /button/i.test(attr(el, "role")) &&
+            ["name", "title", "description"].some(k => bre.test(attr(el, k))))[0];
+        if (!button) throw new Error("no button matches /" + argv[3] + "/ in " + attr(win, "name"));
+        console.log("pressing: " + describe(button) + " in " + attr(win, "name"));
+        return "pressed (" + press(button, (argv[4] || "AXPress").split(",")) + ")";
     }
     if (command === "escape") {
         se.keyCode(53);

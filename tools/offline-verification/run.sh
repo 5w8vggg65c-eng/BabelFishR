@@ -119,16 +119,19 @@ ui_async() {   # ui_async LABEL COMMAND ARGS...: a press that may open a menu/di
   say "ui $label started (pid $pid)"
 }
 
-choose_from_menu() {   # LABEL BUTTON_PATTERN POSITION CHECK MARK
+where() {   # where LABEL PATTERN: "X Y", the centre of the element, or nothing
+  ui "$1" 60 where "$2" > /dev/null
+  grep -E '^[0-9]+ [0-9]+$' "$EVID/ui-$1.txt" | tail -1
+}
+
+choose_from_menu() {   # LABEL "X Y" PATTERN POSITION CHECK MARK
   # Open a Qt pop-up menu and choose its POSITION-th entry with the keyboard
   # (the pop-up's entries are not exposed to accessibility). Opening is tried
   # by an AppleScript click at the button's centre, a CoreGraphics click, and
   # accessibility's AXShowMenu, in turn, until the shell function CHECK says
   # the choice took effect; Escape closes anything left open in between.
-  local label="$1" pattern="$2" position="$3" check="$4" marked="$5" xy x y method
-  ui "$label-where" 30 where "$pattern" || return 1
-  xy="$(grep -E '^[0-9]+ [0-9]+$' "$EVID/ui-$label-where.txt" | tail -1)"
-  x="${xy% *}"; y="${xy#* }"
+  local label="$1" x="${2% *}" y="${2#* }" pattern="$3" position="$4" check="$5"
+  local marked="$6" method
   for method in applescript cgevent axshowmenu; do
     case "$method" in
       applescript)
@@ -151,9 +154,14 @@ choose_from_menu() {   # LABEL BUTTON_PATTERN POSITION CHECK MARK
   return 1
 }
 
-download_dialog_shown() {
-  ui s5-dialog-check 30 find '^Download$'
-  grep -q 'Download' "$EVID/ui-s5-dialog-check.txt"
+download_dialog_shown() {   # the confirmation window, by its title (quick)
+  for _ in 1 2 3 4 5; do
+    sleep 1
+    ui s5-dialog-check 20 windows > /dev/null
+    # macOS shows no title on a message box: its dialog subrole is enough.
+    grep -qE '^Install Large v3 |AXDialog' "$EVID/ui-s5-dialog-check.txt" && return 0
+  done
+  return 1
 }
 
 offline_requested() {   # the switch shows in the saved settings within 45 s
@@ -305,13 +313,18 @@ scenarios() {
   ui s5-before 60 dump
   ui s5-close-assistant 30 press '^Cancel$' 20 AXPress
   sleep 3
+  # Where the two buttons are, found once while nothing is open (a search of
+  # the whole window is slow once a dialog or the download is running).
+  INSTALL_AT="$(where s5-where-install '^Install a (Whisper )?speech model')"
+  MODE_AT="$(where s5-where-mode '^Operating mode')"
+  say "install button at $INSTALL_AT, mode button at $MODE_AT"
   # Large v3 (3.1 GB, so the download is still running at the switch) is the
   # fifth entry (none installed: tiny, base, small, medium, large-v3,
   # large-v3-turbo).
-  choose_from_menu s5-install '^Install a (Whisper )?speech model' 5 download_dialog_shown \
-    "S5-install-chosen"
+  choose_from_menu s5-install "$INSTALL_AT" '^Install a (Whisper )?speech model' 5 \
+    download_dialog_shown "S5-install-chosen"
   # The confirmation's press may not return until the download is under way.
-  ui_async s5-confirm press '^Download$' 20 AXPress
+  ui_async s5-confirm press-in '^Install Large v3 |AXDialog' '^Download$' AXPress
   if wait_app_traffic "$GUI_PID" 120; then
     mark "S5-predownload-active (the window's own packets in the capture)"
     killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting
@@ -319,7 +332,8 @@ scenarios() {
     mark "S5-switch-offline-chosen"
     # OFFLINE FIELD USE is the first entry of the mode menu, chosen while the
     # download runs; each attempt is marked "S5-switch-offline-clicked".
-    choose_from_menu s5-mode '^Operating mode' 1 offline_requested "S5-switch-offline-clicked"
+    choose_from_menu s5-mode "$MODE_AT" '^Operating mode' 1 offline_requested \
+      "S5-switch-offline-clicked"
     if saved_mode | grep -q field-offline; then
       mark "S5-offline-saved"
     else
