@@ -119,13 +119,13 @@ ui_async() {   # ui_async LABEL COMMAND ARGS...: a press that may open a menu/di
   say "ui $label started (pid $pid)"
 }
 
-choose_from_menu() {   # LABEL BUTTON_PATTERN ITEM_PATTERN POSITION
-  ui_async "$1-button" press "$2" 20 AXShowMenu,AXPress
-  sleep 3
-  ui "$1-menu-open" 60 dump
-  if ! ui "$1-item" 15 press "$3" 8 AXPress; then
-    ui "$1-keys" 20 keys "$4"
-  fi
+choose_from_menu() {   # LABEL BUTTON_PATTERN POSITION: click it open, then keys
+  # A mouse click opens a Qt pop-up menu reliably (accessibility's
+  # AXShowMenu did not, and the pop-up's items are not exposed); the entry is
+  # then chosen with the keyboard: Down to its position, Return.
+  ui "$1-click" 30 click "$2"
+  sleep 2
+  ui "$1-keys" 20 keys "$3"
   sleep 2
 }
 
@@ -194,6 +194,8 @@ start() {
 }
 
 calibrate() {
+  # shellcheck disable=SC1090
+  . "$STATE"
   mark "calibration-start (the runner's network is up)"
   local n=0
   cal() {   # cal WHAT COMMAND...: one synthetic attempt, between two marks
@@ -211,7 +213,7 @@ calibrate() {
   cal tcp-unanswered-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 192.0.2.1 9 3000
   cal udp-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" udp 192.0.2.1 9 bfrcal-calibration
   cal dns-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" dns example.org
-  cal mdns-query "$CAL/bfrcal-ctl" mcast
+  cal mdns-query "$CAL/bfrcal-ctl" mcast "$(ipconfig getifaddr "$IFACE")"
   cal bonjour-register-by-child "$CAL/bfrcal-ctl" spawn 6 /usr/bin/dns-sd -R bfrcal-calibration _bfrcal._tcp local 9
   mark "calibration-end"
 }
@@ -243,6 +245,10 @@ scenarios() {
   app_cli prepare-tiny prepare-field --asr-model tiny
   mark "S3-predownload-end"
   du -sk "$BABELFISHR_HOME/models"/* > "$EVID/cached-models.txt" 2>&1
+  # prepare-field returns 1 here (no translation pack), so the setup record
+  # does not select the model: select the cached tiny model for processing.
+  sed -i '' '/^\[asr\]/,/^\[/ s/^model = .*/model = "tiny"/' "$BABELFISHR_HOME/settings.toml"
+  grep -nE '^\[asr\]|^model = ' "$BABELFISHR_HOME/settings.toml" >> "$EVID/cached-models.txt"
   app_cli mode-offline mode --set field-offline
   mark "S3-offline-start processing with the cached model"
   app_cli replay-cached-model replay "$PROFILES/fixture/selftest.wav" \
@@ -268,7 +274,7 @@ scenarios() {
   # medium, large-v3, large-v3-turbo). The menu item is pressed through
   # accessibility when the pop-up exposes it, otherwise chosen with the
   # keyboard (Down x6, Return) as an operator could.
-  choose_from_menu s5-install 'Install a (Whisper )?speech model' '^Install Large v3 turbo' 6
+  choose_from_menu s5-install '^Install a (Whisper )?speech model' 6
   # The confirmation's press may not return until the download is under way.
   ui_async s5-confirm press '^Download$' 20 AXPress
   if wait_app_traffic "$GUI_PID" 120; then
@@ -278,9 +284,7 @@ scenarios() {
     mark "S5-switch-offline-chosen"
     # OFFLINE FIELD USE is the first entry of the mode menu: open it and
     # choose with the keyboard at once, while the download runs.
-    ui_async s5-mode-button press '^Operating mode' 20 AXShowMenu,AXPress
-    sleep 2
-    ui s5-mode-keys 20 keys 1
+    choose_from_menu s5-mode '^Operating mode' 1
     mark "S5-switch-offline-clicked"
     for _ in $(seq 1 90); do
       saved_mode | grep -q field-offline && break
@@ -305,10 +309,13 @@ scenarios() {
 }
 
 control() {   # control LABEL: the control process tries DNS and a connection
+  mark "S6-control-$1-start"
   "$CAL/bfrcal-ctl" dns example.com > "$EVID/outage-$1-dns.txt" 2>&1
   local d=$?
   "$CAL/bfrcal-ctl" tcp example.com 80 3000 > "$EVID/outage-$1-tcp.txt" 2>&1
   local t=$?
+  sleep 2
+  mark "S6-control-$1-end"
   say "control $1: dns rc=$d tcp rc=$t"
   [ $d -eq 0 ] && [ $t -eq 0 ]
 }

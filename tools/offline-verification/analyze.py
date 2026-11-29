@@ -115,6 +115,10 @@ def expectation(phase):
     return "offline: none expected"
 
 
+#: Windows in which the control process makes its synthetic attempts: the
+#: calibration, and the control's attempts around the network outage.
+PROBES = ("cal-", "S6-control-")
+
 # --- packets -----------------------------------------------------------------------
 def actor(name, pid):
     if pid in app_pids or name.startswith("BabelFishR"):
@@ -158,11 +162,11 @@ for line in lines(RAW / "packets.txt"):
                  "out": outbound}
         if who == "app":
             app_packets[phase].append(entry)
-        if phase.startswith("cal-"):
+        if phase.startswith(PROBES):
             calibration_packets[phase.split(" ")[0]].append(entry)
     else:
         other_counts[phase][pname] += 1
-        if phase.startswith("cal-") and flow and ("53" in (src_port, flow.group(4))
+        if phase.startswith(PROBES) and flow and ("53" in (src_port, flow.group(4))
                                                   or "5353" in (src_port, flow.group(4))):
             # Name service traffic during a calibration attempt, whoever sent
             # it: shows where the system resolver's packets are attributed.
@@ -198,7 +202,7 @@ for line in lines(RAW / "mdns.log"):
         item = {"t": round(when, 3), "client": f"{name}:{pid}", "line": line.strip()[:240]}
         if actor(name, pid) == "app":
             dns_app[phase].append(item)
-        elif phase.startswith("cal-"):
+        elif phase.startswith(PROBES):
             dns_cal[phase.split(" ")[0]].append(item)
 dns_interest.close()
 
@@ -218,26 +222,42 @@ EXPECTED = {
     "bonjour-register-by-child": ("Bonjour registration by dns-sd (child of bfrcal-ctl): "
                                   "announced by mDNSResponder", "dns-sd", "dns"),
 }
+OUTAGE = {
+    "before": "DNS and TCP to example.com by bfrcal-ctl, the network up (succeeds)",
+    "during": "DNS and TCP to example.com by bfrcal-ctl, the interface down (fails)",
+    "after": "DNS and TCP to example.com by bfrcal-ctl, the network back (succeeds)",
+}
 calibration = []
 for t, name in marks:
     match = re.match(r"cal-(\d+)-start (\S+)", name)
-    if not match:
+    outage = re.match(r"S6-control-(\S+)-start$", name)
+    if match:
+        key, what = f"cal-{match.group(1)}-start", match.group(2)
+        expected, process, kind = EXPECTED.get(what, (what, "bfrcal", ""))
+        output = EVID / f"calibration-{match.group(1)}-{what}.txt"
+    elif outage:
+        key, what = name, "outage-" + outage.group(1)
+        expected = OUTAGE[outage.group(1).split("-")[0]]
+        process = "bfrcal-ctl"
+        output = EVID / f"outage-{outage.group(1)}-tcp.txt"
+    else:
         continue
-    key, what = f"cal-{match.group(1)}-start", match.group(2)
-    expected, process, kind = EXPECTED.get(what, (what, "", ""))
     packets = calibration_packets.get(key, [])
     own = [p for p in packets if p["proc"].startswith(process) or
            p["eproc"].startswith(process)]
     resolver = sorted({p["proc"].split(":")[0] + (f" (eproc {p['eproc']})" if p["eproc"] else "")
                        for p in packets if p.get("resolver")})
     clients = sorted({d["client"] for d in dns_cal.get(key, [])})
-    output = (EVID / f"calibration-{match.group(1)}-{what}.txt")
     result = output.read_text(errors="replace").strip().splitlines() if output.exists() else []
+    if outage:
+        dns_out = EVID / f"outage-{outage.group(1)}-dns.txt"
+        if dns_out.exists():
+            result = dns_out.read_text(errors="replace").strip().splitlines()[:1] + result
     attributed_packets = sorted({f"{p['proc']} eproc {p['eproc'] or '-'} -> {p['dst']}"
                                  for p in own})[:6]
     calibration.append({
         "attempt": what, "expected": expected, "expected_process": process,
-        "control_output": result[-2:] if result else [],
+        "control_output": result[:3],
         "packets_attributed_to_expected_process": len(own),
         "packet_examples": attributed_packets,
         "resolver_packets_attributed_to": resolver,
@@ -302,10 +322,12 @@ out = ["# Packaged Offline Field Use verification - evidence summary", ""]
 out.append(f"Packets captured with process metadata: {total}; mDNSResponder log lines: "
            f"{dns_lines}.")
 out += ["", "## Calibration (synthetic control traffic)", "",
-        "| attempt | expected | attributed to expected process | via | resolver packets shown as | resolver log clients |",
-        "|---|---|---|---|---|---|"]
+        "| attempt | expected | control said | attributed to expected process | via | resolver packets shown as | resolver log clients |",
+        "|---|---|---|---|---|---|---|"]
 for row in calibration:
-    out.append(f"| {row['attempt']} | {row['expected']} | "
+    said = " / ".join(line.split("] ", 1)[-1] for line in row["control_output"]
+                      if not line.startswith("exit status"))
+    out.append(f"| {row['attempt']} | {row['expected']} | {said or '-'} | "
                f"{'yes' if row['attributable'] else 'NO'} ({row['packets_attributed_to_expected_process']} pkts) | "
                f"{row['via'] or '-'} | {', '.join(row['resolver_packets_attributed_to']) or '-'} | "
                f"{', '.join(row['resolver_log_clients']) or '-'} |")

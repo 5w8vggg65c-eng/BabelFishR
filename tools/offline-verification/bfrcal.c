@@ -7,7 +7,8 @@
  *   NAME dns HOST                    look a name up (system resolver)
  *   NAME tcp HOST PORT TIMEOUT_MS    open a TCP connection; HTTP HEAD if it opens
  *   NAME udp IPV4 PORT TEXT          send one UDP datagram
- *   NAME mcast                       send one mDNS query to 224.0.0.251:5353
+ *   NAME mcast [IFADDR]              send one mDNS query to 224.0.0.251:5353, out of
+ *                                    the interface with address IFADDR
  *   NAME spawn SECONDS PATH ARGS...  run PATH as a child; stop it after SECONDS
  *
  * Exit status 0 when the attempt succeeded, 1 when it failed (a failure is
@@ -95,9 +96,15 @@ static int do_tcp(const char *host, const char *port, int timeout_ms) {
 }
 
 static int send_datagram(const char *ip, int port, const void *data, size_t size,
-                         const char *what) {
+                         const char *what, const char *ifaddr) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) { perror("socket"); return 1; }
+    if (ifaddr && *ifaddr) {
+        struct in_addr out;
+        inet_pton(AF_INET, ifaddr, &out);
+        if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &out, sizeof out) < 0)
+            perror("IP_MULTICAST_IF");
+    }
     struct sockaddr_in to;
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
@@ -110,7 +117,7 @@ static int send_datagram(const char *ip, int port, const void *data, size_t size
     return sent < 0 ? 1 : 0;
 }
 
-static int do_mcast(void) {
+static int do_mcast(const char *ifaddr) {
     /* A standard mDNS question: PTR _bfrcal._tcp.local, class IN. */
     static const unsigned char query[] = {
         0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
@@ -118,7 +125,7 @@ static int do_mcast(void) {
         4, '_', 't', 'c', 'p',
         5, 'l', 'o', 'c', 'a', 'l', 0,
         0, 12, 0, 1};
-    return send_datagram("224.0.0.251", 5353, query, sizeof query, "mdns-query");
+    return send_datagram("224.0.0.251", 5353, query, sizeof query, "mdns-query", ifaddr);
 }
 
 static int do_spawn(int seconds, char **argv) {
@@ -150,8 +157,8 @@ int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "dns")) return do_dns(argv[2]);
     if (argc >= 5 && !strcmp(argv[1], "tcp")) return do_tcp(argv[2], argv[3], atoi(argv[4]));
     if (argc >= 5 && !strcmp(argv[1], "udp"))
-        return send_datagram(argv[2], atoi(argv[3]), argv[4], strlen(argv[4]), "udp");
-    if (argc >= 2 && !strcmp(argv[1], "mcast")) return do_mcast();
+        return send_datagram(argv[2], atoi(argv[3]), argv[4], strlen(argv[4]), "udp", NULL);
+    if (argc >= 2 && !strcmp(argv[1], "mcast")) return do_mcast(argc >= 3 ? argv[2] : NULL);
     if (argc >= 4 && !strcmp(argv[1], "spawn")) return do_spawn(atoi(argv[2]), argv + 3);
     fprintf(stderr, "usage: %s dns|tcp|udp|mcast|spawn ...\n", me);
     return 2;
