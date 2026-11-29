@@ -69,7 +69,27 @@ gui_start() {   # gui_start LABEL: the packaged app's window, in the background
   mark "gui-start $1 pid=$GUI_PID"
 }
 
-gui_stop() {
+gui_show() {   # print the synthetic evidence files into the job log (bounded)
+  for f in "$EVID"/installer.txt "$EVID"/environment.txt "$EVID"/calibration-*.txt \
+           "$EVID"/cached-models.txt "$EVID"/cli-*.txt "$EVID"/outage-*.txt \
+           "$EVID"/exports-listing.txt "$EVID"/screen-*.txt; do
+    [ -f "$f" ] || continue
+    echo "::group::$(basename "$f")"
+    tail -n 40 "$f" | cut -c1-300
+    echo "::endgroup::"
+  done
+  for f in "$EVID"/ui-*.txt; do
+    echo "::group::$(basename "$f")"
+    grep -iE 'windows:|pressing|pressed|error|exit status|AXMenu|AXMenuItem|Install |OFFLINE FIELD USE|Download|Downloading|cancel' "$f" \
+      | head -n 60 | cut -c1-300
+    echo "::endgroup::"
+  done
+  echo "::group::packets-of-interest (calibration windows and the app)"
+  head -n 120 "$EVID/packets-of-interest.txt" | cut -c1-260
+  echo "::endgroup::"
+}
+
+stop() {
   [ -n "${GUI_PID:-}" ] || return 0
   kill -TERM "$GUI_PID" 2>/dev/null
   for _ in $(seq 1 20); do kill -0 "$GUI_PID" 2>/dev/null || break; sleep 1; done
@@ -97,6 +117,16 @@ ui_async() {   # ui_async LABEL COMMAND ARGS...: a press that may open a menu/di
   local pid=$!
   ( sleep 60; kill "$pid" 2>/dev/null ) &
   say "ui $label started (pid $pid)"
+}
+
+choose_from_menu() {   # LABEL BUTTON_PATTERN ITEM_PATTERN POSITION
+  ui_async "$1-button" press "$2" 20 AXShowMenu,AXPress
+  sleep 3
+  ui "$1-menu-open" 60 dump
+  if ! ui "$1-item" 15 press "$3" 8 AXPress; then
+    ui "$1-keys" 20 keys "$4"
+  fi
+  sleep 2
 }
 
 shot() {
@@ -223,19 +253,19 @@ scenarios() {
   ui s5-before 60 dump
   ui s5-close-assistant 30 press '^Cancel$' 20 AXPress
   sleep 3
-  ui_async s5-install-button press 'Install a (Whisper )?speech model' 20 AXPress,AXShowMenu
-  sleep 4
-  ui_async s5-install-item press '^Install Large v3 turbo' 20 AXPress
-  sleep 4
+  # Large v3 turbo is the sixth entry (none installed: tiny, base, small,
+  # medium, large-v3, large-v3-turbo). The menu item is pressed through
+  # accessibility when the pop-up exposes it, otherwise chosen with the
+  # keyboard (Down x6, Return) as an operator could.
+  choose_from_menu s5-install 'Install a (Whisper )?speech model' '^Install Large v3 turbo' 6
   ui s5-confirm 40 press '^Download$' 20 AXPress
   if wait_growth "$BABELFISHR_HOME/models" 90; then
     mark "S5-predownload-active (bytes arriving)"
     sleep 5
     ui s5-downloading 60 dump
     mark "S5-switch-offline-chosen"
-    ui_async s5-mode-button press '^Operating mode' 20 AXShowMenu,AXPress
-    sleep 4
-    ui_async s5-mode-item press '^OFFLINE FIELD USE$' 20 AXPress
+    # OFFLINE FIELD USE is the first entry of the mode menu.
+    choose_from_menu s5-mode '^Operating mode' '^OFFLINE FIELD USE$' 1
     mark "S5-switch-offline-clicked"
     for _ in $(seq 1 90); do
       saved_mode | grep -q field-offline && break

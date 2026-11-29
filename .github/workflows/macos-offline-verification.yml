@@ -79,6 +79,7 @@ jobs:
         run: |
           tools/offline-verification/run.sh stop
           python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw"
+          tools/offline-verification/run.sh show
           hdiutil detach "$RUNNER_TEMP/dmg" || true
 
       - name: Upload the evidence

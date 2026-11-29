@@ -64,10 +64,15 @@ function run(argv) {
         return find(proc, argv[2]).map(describe).join("\n");
     }
     if (command === "keys") {
-        se.processes.whose({unixId: pid})[0].frontmost = true;
+        // Keys go to the frontmost application: say which one that was, and
+        // bring BabelFishR forward only if it was not (activating it while
+        // its pop-up menu is open could close the menu).
+        const front = se.processes.whose({frontmost: true});
+        const was = front.length ? attr(front[0], "name") + ":" + attr(front[0], "unixId") : "?";
+        if (!proc.frontmost()) { proc.frontmost = true; delay(0.5); }
         for (let i = 0; i < parseInt(argv[2], 10); i++) { se.keyCode(125); delay(0.2); }
         se.keyCode(36);
-        return "pressed Down x" + argv[2] + " and Return";
+        return "frontmost was " + was + "; pressed Down x" + argv[2] + " and Return";
     }
     if (command === "press") {
         const until = Date.now() + 1000 * parseFloat(argv[3] || "15");
