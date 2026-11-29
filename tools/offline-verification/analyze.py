@@ -101,11 +101,16 @@ def mark_time(prefix):
 
 #: Phases in which the packaged app may use the network (Online / Setup).
 ONLINE = ("S3-predownload-start", "S5-start", "S5-install-chosen", "S5-predownload-active",
-          "S5-switch-offline-chosen")
+          "S5-switch-offline-chosen", "S5-setup-failed", "S5-download-NOT-started")
 TRANSITION = ("S5-switch-offline-clicked",)
 
 
+S5_SWITCHED = any(name.startswith("S5-offline-saved") for _, name in marks)
+
+
 def expectation(phase):
+    if phase.startswith("S5-") and not S5_SWITCHED and not phase.startswith(TRANSITION):
+        return "online (S5 made no switch to Offline)"
     if phase.startswith(ONLINE):
         return "online (pre-switch)"
     if phase.startswith(TRANSITION):
@@ -219,12 +224,16 @@ EXPECTED = {
     "dns-by-child": ("DNS lookup of example.org by bfrcal-child", "bfrcal-child", "dns"),
     "mdns-query": ("mDNS query to 224.0.0.251:5353 sent by bfrcal-ctl itself",
                    "bfrcal-ctl", "packet"),
+    "tcp6-direct-by-child": ("TCP to the IPv6 documentation address 2001:db8::1 by "
+                             "bfrcal-child (no IPv6 route expected: fails before a packet)",
+                             "bfrcal-child", "packet"),
     "bonjour-register-by-child": ("Bonjour registration by dns-sd (child of bfrcal-ctl): "
                                   "announced by mDNSResponder", "dns-sd", "dns"),
 }
 OUTAGE = {
     "before": "DNS and TCP to example.com by bfrcal-ctl, the network up (succeeds)",
-    "during": "DNS and TCP to example.com by bfrcal-ctl, the interface down (fails)",
+    "during": "DNS and TCP to example.com by bfrcal-ctl, and TCP straight to 192.0.2.1 "
+              "by bfrcal-child, the interface down (fail before a packet)",
     "after": "DNS and TCP to example.com by bfrcal-ctl, the network back (succeeds)",
 }
 calibration = []
@@ -251,8 +260,12 @@ for t, name in marks:
     result = output.read_text(errors="replace").strip().splitlines() if output.exists() else []
     if outage:
         dns_out = EVID / f"outage-{outage.group(1)}-dns.txt"
+        direct = EVID / f"outage-{outage.group(1)}-direct.txt"
         if dns_out.exists():
             result = dns_out.read_text(errors="replace").strip().splitlines()[:1] + result
+        if direct.exists():
+            result = result[:2] + [l for l in direct.read_text(errors="replace").splitlines()
+                                   if "tcp " in l][:1]
     attributed_packets = sorted({f"{p['proc']} eproc {p['eproc'] or '-'} -> {p['dst']}"
                                  for p in own})[:6]
     calibration.append({

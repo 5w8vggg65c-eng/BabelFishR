@@ -47,7 +47,8 @@ static int do_dns(const char *host) {
 static int do_tcp(const char *host, const char *port, int timeout_ms) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
+    /* An IPv6 literal is tried as IPv6; names stay IPv4, as before. */
+    hints.ai_family = strchr(host, ':') ? AF_INET6 : AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     int rc = getaddrinfo(host, port, &hints, &res);
     if (rc) {

@@ -72,7 +72,8 @@ gui_start() {   # gui_start LABEL: the packaged app's window, in the background
 show() {   # print the synthetic evidence files into the job log (bounded)
   for f in "$EVID"/installer.txt "$EVID"/environment.txt "$EVID"/calibration-*.txt \
            "$EVID"/cached-models.txt "$EVID"/cli-*.txt "$EVID"/outage-*.txt \
-           "$EVID"/exports-listing.txt "$EVID"/screen-*.txt; do
+           "$EVID"/exports-listing.txt "$EVID"/screen-*.txt "$EVID"/s5-transfer.txt \
+           "$EVID"/selftest-map.txt; do
     [ -f "$f" ] || continue
     echo "::group::$(basename "$f")"
     tail -n 40 "$f" | cut -c1-300
@@ -80,8 +81,8 @@ show() {   # print the synthetic evidence files into the job log (bounded)
   done
   for f in "$EVID"/ui-*.txt; do
     echo "::group::$(basename "$f")"
-    grep -iE 'windows:|pressing|pressed|error|exit status|AXMenu|AXMenuItem|Install |OFFLINE FIELD USE|Download|Downloading|cancel' "$f" \
-      | head -n 60 | cut -c1-300
+    grep -iE 'windows:|pressing|pressed|error|exit status|AX|\||Install |OFFLINE FIELD USE|Download|Downloading|cancel|scrolled|posted|^[0-9]+ [0-9]+$' "$f" \
+      | head -n 40 | cut -c1-300
     echo "::endgroup::"
   done
   echo "::group::packets-of-interest (calibration windows and the app)"
@@ -188,6 +189,112 @@ choose_by_pointer() {   # LABEL "X Y" ITEMS INDEX MARK
   return 0
 }
 
+actionable() {   # actionable LABEL "X Y" PATTERN: is that control what a click there reaches?
+  if ui "$1" 20 hit "${2% *}" "${2#* }" > /dev/null; then
+    grep -qiE "${3#^}" "$EVID/ui-$1.txt"
+    return
+  fi
+  # No hit test on this machine: at least require the control to sit above
+  # the bottom bar's Open recording button (what the run-9 clicks reached).
+  [ -n "${OPEN_AT:-}" ] && [ "${2#* }" -lt $(( ${OPEN_AT#* } - 25 )) ]
+}
+
+make_actionable() {   # LABEL PATTERN SCROLL_AT: scroll the sidebar until a click reaches it
+  local label="$1" pattern="$2" at="$3" i lines=-10 now before=""
+  for i in $(seq 1 8); do
+    now="$(where "$label-where-$i" "$pattern")"
+    [ -n "$now" ] || return 1
+    if actionable "$label-hit-$i" "$now" "$pattern"; then
+      say "$label: actionable at $now after $((i - 1)) scroll step(s)"
+      echo "$now"
+      return 0
+    fi
+    # Scroll the sidebar; if the control moves the wrong way, reverse.
+    if [ -n "$before" ] && [ "${now#* }" -gt "${before#* }" ]; then lines=$((-lines)); fi
+    before="$now"
+    ui "$label-scroll-$i" 20 scroll "${at% *}" "${at#* }" "$lines" > /dev/null
+    sleep 1
+  done
+  return 1
+}
+
+app_bytes() {   # packets and bytes attributed to BabelFishR processes so far
+  grep -E "proc BabelFishR:[0-9]+" "$RAW/packets.txt" 2>/dev/null \
+    | awk '{ n++; if (match($0, /length [0-9]+/)) b += substr($0, RSTART + 7, RLENGTH - 7) } END { printf "%d packets, %d bytes\n", n, b }'
+}
+
+s5_install() {   # Online / Setup: Large v3, a real transfer under way (0: under way)
+  local at sidebar lines popup item
+  OPEN_AT="$(where s5-where-open '^Open recording')"
+  sidebar="$(where s5-where-sidebar '^Install a (Whisper )?speech model')"
+  [ -n "$sidebar" ] || { mark "S5-setup-failed (install control not found)"; return 1; }
+  # Scroll with the pointer over the sidebar, above the bottom bar.
+  at="$(make_actionable s5-install '^Install a (Whisper )?speech model' "${sidebar% *} 300")" || {
+    mark "S5-setup-failed (install control never visibly actionable)"; return 1; }
+  at="$(echo "$at" | tail -1)"
+  shot s5-install-visible
+  ui s5-install-click 20 cgclick "${at% *}" "${at#* }"
+  sleep 1.5
+  lines="$(geom s5-install-geom)"
+  if echo "$lines" | grep -q 'Replay a WAV recording'; then
+    mark "S5-setup-failed (Replay a WAV recording opened)"
+    ui s5-replay-escape 10 escape
+    return 1
+  fi
+  popup="$(echo "$lines" | awk -F'|' '$2 != "AXStandardWindow" && $2 != "AXDialog" && $2 != "AXSystemDialog"' | head -1)"
+  [ -n "$popup" ] || { mark "S5-setup-failed (no menu opened: $lines)"; return 1; }
+  # Large v3, the 5th of 6 rows (tiny, base, small, medium, large-v3, large-v3-turbo).
+  item="$(echo "$popup" | awk -F'|' '{ pad = 5; h = ($6 - 2 * pad) / 6; printf "%d %d", $3 + $5 / 2, $4 + pad + h * 4.5 }')"
+  ui s5-install-item-hit 20 hit "${item% *}" "${item#* }"
+  ui s5-install-item 20 cgclick "${item% *}" "${item#* }"
+  mark "S5-install-chosen (Large v3, pointer)"
+  sleep 2
+  geom s5-confirmation-geom > /dev/null
+  shot s5-confirmation
+  ui_async s5-confirm press-in 'AXDialog|^Install ' '^Download$' AXPress
+  if ! wait_app_traffic "$GUI_PID" 60; then
+    ui_async s5-confirm-wide press '^Download$' 60 AXPress
+    wait_app_traffic "$GUI_PID" 90 || { mark "S5-download-NOT-started (no packets from the app)"; return 1; }
+  fi
+  mark "S5-predownload-active (the app's own packets in the capture)"
+  for i in 1 2 3; do
+    echo "transfer sample $i: $(app_bytes); profile $(folder_kb "$BABELFISHR_HOME") KB; HF cache $(folder_kb "$HOME/.cache/huggingface") KB" \
+      >> "$EVID/s5-transfer.txt"
+    sleep 3
+  done
+  killall -9 osascript "System Events" 2>/dev/null
+  return 0
+}
+
+s5_switch() {   # while the transfer runs: Offline Field Use from the mode menu
+  local at lines popup item
+  at="$(make_actionable s5-mode '^Operating mode' "$(where s5-where-mode '^Operating mode')")" || {
+    mark "S5-switch-NOT-made (mode control not visibly actionable)"; return 1; }
+  at="$(echo "$at" | tail -1)"
+  ui s5-mode-click 20 cgclick "${at% *}" "${at#* }"
+  sleep 1.5
+  lines="$(geom s5-mode-geom)"
+  popup="$(echo "$lines" | awk -F'|' '$2 != "AXStandardWindow" && $2 != "AXDialog" && $2 != "AXSystemDialog"' | head -1)"
+  [ -n "$popup" ] || { mark "S5-switch-NOT-made (no mode menu: $lines)"; return 1; }
+  # OFFLINE FIELD USE, the 1st of 3 rows.
+  item="$(echo "$popup" | awk -F'|' '{ pad = 5; h = ($6 - 2 * pad) / 3; printf "%d %d", $3 + $5 / 2, $4 + pad + h * 0.5 }')"
+  ui s5-mode-item-hit 20 hit "${item% *}" "${item#* }"
+  ui s5-mode-item 20 cgclick "${item% *}" "${item#* }"
+  mark "S5-switch-offline-clicked (Offline Field Use requested)"
+  echo "at the request: $(app_bytes)" >> "$EVID/s5-transfer.txt"
+  for _ in $(seq 1 60); do
+    saved_mode | grep -q field-offline && break
+    sleep 1
+  done
+  if saved_mode | grep -q field-offline; then
+    mark "S5-offline-saved (took effect: saved)"
+    echo "when saved: $(app_bytes); settings mtime $(stat -f %m "$BABELFISHR_HOME/settings.toml")" >> "$EVID/s5-transfer.txt"
+    return 0
+  fi
+  mark "S5-offline-NOT-saved within 60 s"
+  return 1
+}
+
 download_started() {   # press Download in the confirmation; the window's packets say
   # Reading the confirmation's contents through accessibility hangs while it
   # is open (revision 7), but pressing its button works (revision 2): press
@@ -290,6 +397,7 @@ calibrate() {
   cal tcp-unanswered-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 192.0.2.1 9 3000
   cal udp-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" udp 192.0.2.1 9 bfrcal-calibration
   cal dns-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" dns example.org
+  cal tcp6-direct-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 2001:db8::1 9 3000
   cal mdns-query "$CAL/bfrcal-ctl" mcast "$(ipconfig getifaddr "$IFACE")"
   cal bonjour-register-by-child "$CAL/bfrcal-ctl" spawn 6 /usr/bin/dns-sd -R bfrcal-calibration _bfrcal._tcp local 9
   mark "calibration-end"
@@ -338,6 +446,16 @@ scenarios() {
   ls -la "$PROFILES/exports" > "$EVID/exports-listing.txt" 2>&1
   mark "S4-end"
 
+  # S7: the packaged selftest in a fresh work directory and profile, mapped
+  # burst by burst to what it recorded.
+  export BABELFISHR_HOME="$PROFILES/selftest-home"
+  mkdir -p "$BABELFISHR_HOME"
+  mark "S7-start packaged selftest, fresh work directory"
+  app_cli selftest-fresh selftest --workdir "$PROFILES/selftest-fresh"
+  python3 "$H/selftest_map.py" "$PROFILES/selftest-fresh" "$EVID/selftest-map.json" \
+    > "$EVID/selftest-map.txt" 2>&1
+  mark "S7-end"
+
   # S5: in the window, a model download in Online / Setup, then Offline Field
   # Use chosen while it runs. The app is left running for the outage.
   profile switching online-setup
@@ -347,49 +465,15 @@ scenarios() {
   ui s5-before 60 dump
   ui s5-close-assistant 30 press '^Cancel$' 20 AXPress
   sleep 3
-  # Where the two buttons are, found once while nothing is open (a search of
-  # the whole window is slow once a dialog or the download is running).
-  INSTALL_AT="$(where s5-where-install '^Install a (Whisper )?speech model')"
-  MODE_AT="$(where s5-where-mode '^Operating mode')"
-  say "install button at $INSTALL_AT, mode button at $MODE_AT"
-  # Large v3 (3.1 GB, so the download is still running at the switch) is the
-  # fifth entry (none installed: tiny, base, small, medium, large-v3,
-  # large-v3-turbo).
-  STARTED=no
-  for attempt in 1 2; do
-    choose_by_pointer "s5-install-$attempt" "$INSTALL_AT" 6 5 "S5-install-chosen" || continue
-    sleep 2
-    geom "s5-dialog-$attempt" > /dev/null
-    # Download in the confirmation: that window first, then the whole app.
-    ui_async "s5-confirm-$attempt" press-in 'AXDialog|^Install ' '^Download$' AXPress
-    if wait_app_traffic "$GUI_PID" 60; then STARTED=yes; break; fi
-    ui_async "s5-confirm-wide-$attempt" press '^Download$' 60 AXPress
-    if wait_app_traffic "$GUI_PID" 90; then STARTED=yes; break; fi
-    killall -9 osascript "System Events" 2>/dev/null
-    ui "s5-install-$attempt-escape" 10 escape
-  done
-  if [ "$STARTED" = yes ]; then
-    mark "S5-predownload-active (the window's own packets in the capture)"
-    killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting
-    sleep 5
-    mark "S5-switch-offline-chosen"
-    # OFFLINE FIELD USE is the first entry of the mode menu, chosen while the
-    # download runs; each attempt is marked "S5-switch-offline-clicked".
-    for attempt in 1 2; do
-      choose_by_pointer "s5-mode-$attempt" "$MODE_AT" 3 1 "S5-switch-offline-clicked" \
-        && offline_requested && break
-    done
-    if saved_mode | grep -q field-offline; then
-      mark "S5-offline-saved"
-    else
-      mark "S5-offline-NOT-saved"
-    fi
+  if s5_install && s5_switch; then
+    echo "S5_DONE=yes" >> "$STATE"
   else
-    mark "S5-download-NOT-started (no packets from the window)"
+    echo "S5_DONE=no" >> "$STATE"
   fi
   sleep 10
-  ui s5-after 60 dump
+  geom s5-after-geom > /dev/null
   shot s5-after
+  ui s5-mode-after 60 find '^Operating mode'
   echo "models folder after: $(folder_kb "$BABELFISHR_HOME/models") KB" >> "$EVID/run-log.txt"
   sleep 45
   echo "models folder 45 s later: $(folder_kb "$BABELFISHR_HOME/models") KB" >> "$EVID/run-log.txt"
@@ -403,6 +487,8 @@ control() {   # control LABEL: the control process tries DNS and a connection
   local d=$?
   "$CAL/bfrcal-ctl" tcp example.com 80 3000 > "$EVID/outage-$1-tcp.txt" 2>&1
   local t=$?
+  "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 192.0.2.1 9 2000 \
+    > "$EVID/outage-$1-direct.txt" 2>&1
   sleep 2
   mark "S6-control-$1-end"
   say "control $1: dns rc=$d tcp rc=$t"
@@ -413,14 +499,17 @@ outage() {
   # shellcheck disable=SC1090
   . "$STATE"
   export BABELFISHR_HOME="$GUI_PROFILE"
-  if ! kill -0 "$GUI_PID" 2>/dev/null || ! saved_mode | grep -q field-offline; then
-    say "the S5 window is not running in Offline Field Use; starting one on the offline profile"
+  if [ "${S5_DONE:-no}" = yes ] && kill -0 "$GUI_PID" 2>/dev/null \
+      && saved_mode | grep -q field-offline; then
+    mark "S6-start network loss and return: the S5 app and profile, in Offline Field Use"
+  else
+    say "PRECONDITION MISSING: the S5 app did not reach Offline Field Use after a download"
     gui_stop
     export BABELFISHR_HOME="$PROFILES/offline-missing"
     gui_start s6
     sleep 20
+    mark "S6-start network loss and return: PRECONDITION MISSING, a fresh Offline window (not the S5 app)"
   fi
-  mark "S6-start network loss and return, the app running in Offline Field Use"
   control before
   mark "S6-network-down $IFACE"
   sudo -n ifconfig "$IFACE" down

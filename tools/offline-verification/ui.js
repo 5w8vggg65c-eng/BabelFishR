@@ -9,6 +9,8 @@
 //   osascript -l JavaScript ui.js PID escape
 //   osascript -l JavaScript ui.js PID windows             (window titles: quick)
 //   osascript -l JavaScript ui.js PID geom                ("title|subrole|x|y|w|h" each)
+//   osascript -l JavaScript ui.js PID scroll X Y LINES    (scroll-wheel event at X,Y)
+//   osascript -l JavaScript ui.js PID hit X Y             (what is really under X,Y)
 //   osascript -l JavaScript ui.js PID dialog-has PATTERN  (search windows other than the main one)
 //   osascript -l JavaScript ui.js PID press-in WINDOW BUTTON [ACTIONS]  (search one window)
 // PATTERN is a case-insensitive regular expression matched against each
@@ -95,6 +97,30 @@ function run(argv) {
     }
     if (command === "windows") {      // "title | subrole" for each window
         return proc.windows().map(w => attr(w, "name") + " | " + attr(w, "subrole")).join("\n");
+    }
+    if (command === "scroll") {
+        ObjC.import("CoreGraphics");
+        const event = $.CGEventCreateScrollWheelEvent2($(), $.kCGScrollEventUnitLine, 1,
+                                                       parseInt(argv[4], 10), 0, 0);
+        $.CGEventSetLocation(event, {x: parseFloat(argv[2]), y: parseFloat(argv[3])});
+        $.CGEventPost($.kCGHIDEventTap, event);
+        return "scrolled " + argv[4] + " lines at " + argv[2] + "," + argv[3];
+    }
+    if (command === "hit") {
+        // Ask macOS which accessibility element is at this point - the
+        // element a click there would reach, clipping and overlaps included.
+        ObjC.import("ApplicationServices");
+        const app = $.AXUIElementCreateApplication(pid);
+        const found = Ref();
+        const err = $.AXUIElementCopyElementAtPosition(app, parseFloat(argv[2]),
+                                                       parseFloat(argv[3]), found);
+        if (err !== 0) throw new Error("no element at that point (AXError " + err + ")");
+        const read = name => {
+            const value = Ref();
+            if ($.AXUIElementCopyAttributeValue(found[0], $(name), value) !== 0) return "";
+            try { return String(ObjC.unwrap(value[0])); } catch (e) { return ""; }
+        };
+        return ["AXRole", "AXTitle", "AXDescription", "AXValue"].map(read).join(" | ");
     }
     if (command === "geom") {
         return proc.windows().map(w => {
