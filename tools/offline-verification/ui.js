@@ -118,7 +118,10 @@ function run(argv) {
         const read = name => {
             const value = Ref();
             if ($.AXUIElementCopyAttributeValue(found[0], $(name), value) !== 0) return "";
-            try { return String(ObjC.unwrap(value[0])); } catch (e) { return ""; }
+            try {
+                const object = ObjC.castRefToObject(value[0]);
+                return object.js !== undefined ? String(object.js) : String(ObjC.unwrap(object));
+            } catch (e) { return ""; }
         };
         return ["AXRole", "AXTitle", "AXDescription", "AXValue"].map(read).join(" | ");
     }

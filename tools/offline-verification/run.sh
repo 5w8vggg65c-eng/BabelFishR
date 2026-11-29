@@ -76,7 +76,7 @@ show() {   # print the synthetic evidence files into the job log (bounded)
            "$EVID"/selftest-map.txt; do
     [ -f "$f" ] || continue
     echo "::group::$(basename "$f")"
-    tail -n 40 "$f" | cut -c1-300
+    tail -n 120 "$f" | cut -c1-300
     echo "::endgroup::"
   done
   for f in "$EVID"/ui-*.txt; do
@@ -190,12 +190,15 @@ choose_by_pointer() {   # LABEL "X Y" ITEMS INDEX MARK
 }
 
 actionable() {   # actionable LABEL "X Y" PATTERN: is that control what a click there reaches?
-  if ui "$1" 20 hit "${2% *}" "${2#* }" > /dev/null; then
+  # The hit test (what macOS reports under the point) decides when it can be
+  # read; otherwise (run 10 read "[object Ref]") the control must at least sit
+  # above the bottom bar's Open recording button, which the run-9 clicks hit.
+  if ui "$1" 20 hit "${2% *}" "${2#* }" > /dev/null \
+      && grep -qE '^AX[A-Za-z]+ \|' "$EVID/ui-$1.txt"; then
     grep -qiE "${3#^}" "$EVID/ui-$1.txt"
     return
   fi
-  # No hit test on this machine: at least require the control to sit above
-  # the bottom bar's Open recording button (what the run-9 clicks reached).
+  echo "hit test unreadable: geometric check against the bottom bar at ${OPEN_AT:-?}" >> "$EVID/ui-$1.txt"
   [ -n "${OPEN_AT:-}" ] && [ "${2#* }" -lt $(( ${OPEN_AT#* } - 25 )) ]
 }
 
