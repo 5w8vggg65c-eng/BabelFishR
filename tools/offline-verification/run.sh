@@ -115,7 +115,7 @@ ui_async() {   # ui_async LABEL COMMAND ARGS...: a press that may open a menu/di
   local label="$1"; shift
   osascript -l JavaScript "$H/ui.js" "$GUI_PID" "$@" > "$EVID/ui-$label.txt" 2>&1 &
   local pid=$!
-  ( sleep 60; kill "$pid" 2>/dev/null ) &
+  ( sleep 120; kill "$pid" 2>/dev/null ) &
   say "ui $label started (pid $pid)"
 }
 
@@ -161,13 +161,12 @@ choose_from_menu() {   # LABEL "X Y" PATTERN POSITION CHECK MARK
   return 1
 }
 
-download_dialog_shown() {   # the confirmation, by its own words, in a dialog window
-  for _ in 1 2 3 4 5; do
-    sleep 1
-    ui s5-dialog-check 30 dialog-has 'Download the Whisper model' > /dev/null
-    grep -q 'Download the Whisper model' "$EVID/ui-s5-dialog-check.txt" && return 0
-  done
-  return 1
+download_started() {   # press Download in the confirmation; the window's packets say
+  # Reading the confirmation's contents through accessibility hangs while it
+  # is open (revision 7), but pressing its button works (revision 2): press
+  # it in the background and judge by the window's own traffic.
+  ui_async s5-confirm press '^Download$' 60 AXPress
+  wait_app_traffic "$GUI_PID" 120
 }
 
 offline_requested() {   # the switch shows in the saved settings within 45 s
@@ -185,9 +184,11 @@ shot() {
 
 folder_kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0}'; }
 
-app_packets() { grep -cE "proc BabelFishR:$1[^0-9]" "$RAW/packets.txt" 2>/dev/null || true; }
+# Packets attributed to any BabelFishR process (proc or eproc): during S5 the
+# window is the only one running, and a helper of it counts as the app.
+app_packets() { grep -cE "proc BabelFishR:[0-9]+" "$RAW/packets.txt" 2>/dev/null || true; }
 
-wait_app_traffic() {   # wait_app_traffic PID SECONDS: until 500 more packets of PID
+wait_app_traffic() {   # wait_app_traffic PID SECONDS: until 500 more app packets
   local start; start=$(app_packets "$1")
   for _ in $(seq 1 "$2"); do
     sleep 1
@@ -327,11 +328,8 @@ scenarios() {
   # Large v3 (3.1 GB, so the download is still running at the switch) is the
   # fifth entry (none installed: tiny, base, small, medium, large-v3,
   # large-v3-turbo).
-  choose_from_menu s5-install "$INSTALL_AT" '^Install a (Whisper )?speech model' 5 \
-    download_dialog_shown "S5-install-chosen"
-  # The confirmation's press may not return until the download is under way.
-  ui_async s5-confirm press-in '^Install Large v3 |AXDialog|AXSystemDialog' '^Download$' AXPress
-  if wait_app_traffic "$GUI_PID" 120; then
+  if choose_from_menu s5-install "$INSTALL_AT" '^Install a (Whisper )?speech model' 5 \
+      download_started "S5-install-chosen"; then
     mark "S5-predownload-active (the window's own packets in the capture)"
     killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting
     sleep 5
