@@ -29,10 +29,12 @@ mkdir -p "$EVID" "$RAW" "$CAL" "$PROFILES"
 
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
 say() { printf '%s %s\n' "$(now)" "$*" | tee -a "$EVID/run-log.txt"; }
-mark() {
-  printf '%s\t%s\n' "$(now)" "$1" >> "$EVID/timeline.tsv"
-  "$CAL/bfrcal-mark" udp 192.0.2.1 9 "MARK $1" >/dev/null 2>&1 || true
-  say "MARK $1"
+mark() {   # one line per mark: run 11 put a newline in a label, which broke the timeline
+  local label
+  label="$(printf '%s' "$1" | tr '\n\t' '; ')"
+  printf '%s\t%s\n' "$(now)" "$label" >> "$EVID/timeline.tsv"
+  "$CAL/bfrcal-mark" udp 192.0.2.1 9 "MARK $label" >/dev/null 2>&1 || true
+  say "MARK $label"
 }
 remember() { echo "$1=$2" >> "$STATE"; }
 
@@ -167,6 +169,15 @@ geom() {   # geom LABEL: BabelFishR's windows, "title|subrole|x|y|w|h"
   grep '|' "$EVID/ui-$1.txt"
 }
 
+popup_of() {   # popup_of LINES ITEMS: the menu pop-up among geom's windows
+  # Qt's pop-up menu has no title, and macOS may report it as an AXDialog
+  # (run 11: "|AXDialog|10|551|335|152" under the install button); titled
+  # windows are the main window and real dialogs. It must be tall enough to
+  # hold ITEMS rows.
+  echo "$1" | awk -F'|' -v n="$2" '$2 != "AXStandardWindow" && $6 >= n * 15 &&
+    ($1 == "" || ($2 != "AXDialog" && $2 != "AXSystemDialog"))' | head -1
+}
+
 choose_by_pointer() {   # LABEL "X Y" ITEMS INDEX MARK
   # Click the menu button (a real mouse event), find the pop-up's window and
   # click its INDEX-th of ITEMS equal rows. If a dialog is already up (an
@@ -175,7 +186,7 @@ choose_by_pointer() {   # LABEL "X Y" ITEMS INDEX MARK
   ui "$label-click" 20 cgclick "$x" "$y"
   sleep 1.5
   lines="$(geom "$label-geom")"
-  popup="$(echo "$lines" | awk -F'|' '$2 != "AXStandardWindow" && $2 != "AXDialog" && $2 != "AXSystemDialog"' | head -1)"
+  popup="$(popup_of "$lines" "$items")"
   if [ -z "$popup" ]; then
     echo "$lines" | grep -qE '\|AX(System)?Dialog\|' && { mark "$marked (a dialog opened with the menu)"; return 0; }
     say "menu $label: no pop-up window ($lines)"
@@ -244,11 +255,19 @@ s5_install() {   # Online / Setup: Large v3, a real transfer under way (0: under
     ui s5-replay-escape 10 escape
     return 1
   fi
-  popup="$(echo "$lines" | awk -F'|' '$2 != "AXStandardWindow" && $2 != "AXDialog" && $2 != "AXSystemDialog"' | head -1)"
+  popup="$(popup_of "$lines" 6)"
   [ -n "$popup" ] || { mark "S5-setup-failed (no menu opened: $lines)"; return 1; }
+  say "install menu: pop-up $popup"
   # Large v3, the 5th of 6 rows (tiny, base, small, medium, large-v3, large-v3-turbo).
   item="$(echo "$popup" | awk -F'|' '{ pad = 5; h = ($6 - 2 * pad) / 6; printf "%d %d", $3 + $5 / 2, $4 + pad + h * 4.5 }')"
+  # Click only if the hit test, when it names a model, names Large v3.
   ui s5-install-item-hit 20 hit "${item% *}" "${item#* }"
+  if grep -qE '(Install|Repair|Verify) [A-Z]' "$EVID/ui-s5-install-item-hit.txt" \
+      && ! grep -qE 'Large v3 \(' "$EVID/ui-s5-install-item-hit.txt"; then
+    mark "S5-setup-failed (row at $item is not Large v3: $(grep -m1 -E '(Install|Repair|Verify) [A-Z]' "$EVID/ui-s5-install-item-hit.txt"))"
+    ui s5-install-escape 10 escape
+    return 1
+  fi
   ui s5-install-item 20 cgclick "${item% *}" "${item#* }"
   mark "S5-install-chosen (Large v3, pointer)"
   sleep 2
@@ -277,8 +296,9 @@ s5_switch() {   # while the transfer runs: Offline Field Use from the mode menu
   ui s5-mode-click 20 cgclick "${at% *}" "${at#* }"
   sleep 1.5
   lines="$(geom s5-mode-geom)"
-  popup="$(echo "$lines" | awk -F'|' '$2 != "AXStandardWindow" && $2 != "AXDialog" && $2 != "AXSystemDialog"' | head -1)"
+  popup="$(popup_of "$lines" 3)"
   [ -n "$popup" ] || { mark "S5-switch-NOT-made (no mode menu: $lines)"; return 1; }
+  say "mode menu: pop-up $popup"
   # OFFLINE FIELD USE, the 1st of 3 rows.
   item="$(echo "$popup" | awk -F'|' '{ pad = 5; h = ($6 - 2 * pad) / 3; printf "%d %d", $3 + $5 / 2, $4 + pad + h * 0.5 }')"
   ui s5-mode-item-hit 20 hit "${item% *}" "${item#* }"

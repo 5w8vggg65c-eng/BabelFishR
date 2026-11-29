@@ -41,6 +41,7 @@ jobs:
           python-version: "3.12"
 
       - name: Fetch the installer by ID and verify the DMG
+        id: fetch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -69,7 +70,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      # Runs even when a step before it failed (run 11: an analysis error
+      # skipped it), as long as the installer was fetched and verified.
       - name: Network loss and return while the app runs
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 15
         run: tools/offline-verification/run.sh outage
@@ -78,9 +82,12 @@ jobs:
         if: always()
         run: |
           tools/offline-verification/run.sh stop
-          python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw"
+          # The evidence is printed even if the analysis fails; the step still fails then.
+          rc=0
+          python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw" || rc=$?
           tools/offline-verification/run.sh show
           hdiutil detach "$RUNNER_TEMP/dmg" || true
+          exit "$rc"
 
       - name: Upload the evidence
         if: always()

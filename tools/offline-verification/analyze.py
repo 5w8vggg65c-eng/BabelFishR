@@ -52,8 +52,13 @@ def lines(path):
 marks = []
 for line in lines(EVID / "timeline.tsv"):
     when, _, label = line.rstrip("\n").partition("\t")
-    if when:
+    try:
         marks.append((float(when), label))
+    except ValueError:
+        # Not "TIME<TAB>label": the rest of the previous label (run 11 wrote
+        # a label with a newline in it). Keep it with that mark.
+        if marks and line.strip():
+            marks[-1] = (marks[-1][0], marks[-1][1] + "; " + line.strip())
 marks.sort()
 
 app_pids = set()
@@ -348,7 +353,7 @@ out += ["", "## Packaged app, per phase", "",
         "| phase | expectation | app packets | app DNS requests | top app destinations |",
         "|---|---|---|---|---|"]
 for row in phases:
-    out.append(f"| {row['phase']} | {row['expectation']} | {row['app_packets']} | "
+    out.append(f"| {row['phase'].replace('|', '/')} | {row['expectation']} | {row['app_packets']} | "
                f"{row['app_dns_requests']} | "
                f"{', '.join(f'{d} ({n})' for d, n in row['app_packet_destinations']) or '-'} |")
 out += ["", f"Offline phases with app traffic: {len(offline_violations)}",
