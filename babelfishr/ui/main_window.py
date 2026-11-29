@@ -2304,8 +2304,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"It is at:\n{directory}")
 
     #: Display order for the banner. Audio problems first: they decide whether
-    #: anything is being recorded at all.
-    _WARNING_SOURCES = ("audio-input", "audio-backend", "engines", "general")
+    #: anything is being recorded at all. Then an operating mode in force but
+    #: not saved: the next launch may open in another mode.
+    _WARNING_SOURCES = ("audio-input", "audio-backend", "mode-save", "engines", "general")
 
     def _warn(self, text: str, source: str = "general") -> None:
         """Show a warning, remembering what it is about.
@@ -3076,6 +3077,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mode_button.setAccessibleDescription(
             f"Operating mode, currently {mode.label}")
         self._sync_mode_box()
+        self._refresh_mode_save_warning()
+
+    def _refresh_mode_save_warning(self) -> None:
+        """While the mode in force is not saved, say so on the warning
+        banner: it is enforced now, but the next launch reads the last saved
+        settings. Retracted once a save succeeds."""
+        error = getattr(self.app, "mode_save_error", "")
+        if not error:
+            self._clear_warning("mode-save")
+            return
+        mode = self.app.mode
+        now = (" - nothing is downloaded in this session" if not mode.allows_downloads
+               else "")
+        self._warn(
+            f"{mode.title} is active now{now}, but saving it failed ({error}). "
+            f"BabelFishR may reopen in a different mode: after reopening, check "
+            f"the operating mode before use. Choose {mode.title} again to retry "
+            f"saving.", source="mode-save")
 
     def _choose_mode(self) -> None:
         modes = [m.label for m in OperatingMode]

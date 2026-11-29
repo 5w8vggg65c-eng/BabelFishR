@@ -304,6 +304,9 @@ class BabelFishRApp:
         self.transfers = _transfer_registry()
         self.mode_settle_timeout = MODE_SETTLE_TIMEOUT
         self._mode_transition: Optional[ModeTransition] = None
+        #: Why the mode in force could not be saved, or "" once it is saved.
+        #: The mode is enforced in this session either way (see _save_mode).
+        self.mode_save_error = ""
 
         self.transcription: Optional[TranscriptionEngine] = None
         self.translation: Optional[TranslationEngine] = None
@@ -635,6 +638,8 @@ class BabelFishRApp:
                 pending.abandon(
                     f"{pending.target.title} was not turned on: "
                     f"{target.title} was chosen again before it took effect.")
+            if persist and self.mode_save_error:
+                self._save_mode()          # chosen again: try saving it again
             return ModeTransition(self, target, persist, 0.0,
                                   state=ModeTransition.DONE)
 
@@ -670,10 +675,20 @@ class BabelFishRApp:
         self._retire_processing()
         self.config.mode = target.value
         if persist:
-            try:
-                self.config.save()
-            except OSError as exc:  # noqa: BLE001 - never fatal
-                log.warning("could not persist the operating mode: %s", exc)
+            self._save_mode()
+
+    def _save_mode(self) -> None:
+        """Save the mode in force. A failure does not undo it - this session
+        keeps the mode just chosen and its network policy - but is kept in
+        ``mode_save_error`` (until a save succeeds) for the window to show,
+        because the next launch reads the last saved settings."""
+        try:
+            self.config.save()
+        except OSError as exc:  # noqa: BLE001 - never fatal
+            log.warning("could not persist the operating mode: %s", exc)
+            self.mode_save_error = str(exc) or type(exc).__name__
+        else:
+            self.mode_save_error = ""
 
     def whisper_model_directory(self, name: str) -> pathlib.Path:
         """Where this selection would load its weights, including a custom model."""
