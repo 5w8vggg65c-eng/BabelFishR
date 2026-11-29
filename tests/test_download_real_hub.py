@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+import threading
 import time
 
 import pytest
@@ -62,7 +63,8 @@ class InMemoryHub:
     requests, serving two revisions (``main`` is the newer one, B).
     *tamper* replaces what is served for a file (any revision)."""
 
-    def __init__(self, fail_model_info=False, chunk=8192, files=None, tamper=None):
+    def __init__(self, fail_model_info=False, chunk=8192, files=None, tamper=None,
+                 hold=None):
         files = files or FILES
         self.revisions = {COMMIT: files, COMMIT_B: other_revision(files)}
         self.main = COMMIT_B
@@ -73,6 +75,21 @@ class InMemoryHub:
         self.revisions_asked = []           # the revision of every rev-scoped request
         self.ranges = []
         self.served = {}
+        #: *hold* names a file whose body waits before its first byte: the
+        #: transfer is parked on the server (``held`` set) until ``release``.
+        self.hold = hold
+        self.held = threading.Event()
+        self.release = threading.Event()
+        self.sent = 0                       # body bytes actually handed over
+
+    def _body(self, name, chunks):
+        for chunk in chunks:
+            if name == self.hold and not self.release.is_set():
+                self.held.set()
+                if not self.release.wait(30):
+                    raise OSError("the held transfer was never released")
+            self.sent += len(chunk)
+            yield chunk
 
     @property
     def files(self):
@@ -133,7 +150,7 @@ class InMemoryHub:
             body = data[start:]
             self.served[name] = self.served.get(name, 0) + len(body)
             chunks = [body[i:i + self.chunk] for i in range(0, len(body), self.chunk)]
-            return httpx2.Response(status, headers=headers, content=iter(chunks))
+            return httpx2.Response(status, headers=headers, content=self._body(name, chunks))
         return httpx2.Response(404)
 
 
@@ -257,35 +274,76 @@ def test_the_install_panel_finishes_after_verification(hub, tmp_path, monkeypatc
     from test_offline_indicator import Jobs
     from PySide6 import QtWidgets
 
-    hub(fail_model_info=fail_model_info)
-    verified = []
+    from gui_input import post_text, pump_until
+
+    server = hub(fail_model_info=fail_model_info, hold="model.bin")
+    verifying, verified_release, verified = (threading.Event(), threading.Event(), [])
 
     class Result:
         engine_version = "test"
 
-    monkeypatch.setattr(whisper_local.FasterWhisperEngine, "warm_up",
-                        lambda self: verified.append(time.monotonic()) or Result())
+    def warm_up(self):
+        verifying.set()                       # the offline verification, held
+        assert verified_release.wait(30), "the verification was never released"
+        verified.append(time.monotonic())
+        return Result()
+
+    monkeypatch.setattr(whisper_local.FasterWhisperEngine, "warm_up", warm_up)
     config.app_home = str(tmp_path / "home")
     config.mode = OperatingMode.ONLINE_SETUP.value
     Jobs(monkeypatch)
     window = MainWindow(BabelFishRApp(config=config, store=store))
     monkeypatch.setattr(window, "_choose", lambda *a, **k: "Download")
-    texts = []
+    window.show()
+    panel = window.install_panel
     try:
         window._install_model("large-v3-turbo")
-        deadline = time.monotonic() + 60
-        while window._install_worker is not None and time.monotonic() < deadline:
-            QtWidgets.QApplication.processEvents()
-            texts.append(window.install_panel.status.text())
-            time.sleep(0.005)
-        final = window.install_panel.status.text()
+        # 1. Parked on the server before model.bin's first byte, once the
+        #    other two files (fetched in parallel without a verified total)
+        #    have been handed over: the client has exactly their bytes.
+        received = len(FILES["config.json"]) + len(FILES["tokenizer.json"])
+        assert pump_until(lambda: server.held.is_set() and server.sent == received, 30), \
+            f"never parked with the other files sent ({server.sent} bytes)"
+        if fail_model_info:
+            expected = "Downloading — 5.1 KB received (total not known)"
+            assert pump_until(lambda: panel.status.text() == expected, 10), \
+                panel.status.text()
+            assert (panel.bar.minimum(), panel.bar.maximum()) == (0, 0)
+        else:
+            expected = "Downloading — 5.1 KB of 262.2 KB (2%) · file 3 of 3"
+            assert pump_until(lambda: panel.status.text() == expected, 10), \
+                panel.status.text()
+            assert (panel.bar.minimum(), panel.bar.maximum()) == (0, 1000)
+            assert panel.bar.value() == received * 1000 // TOTAL
+        # Real input, queued for the event loop, handled while still parked.
+        post_text(window.search_field, "held")
+        assert pump_until(lambda: window.search_field.text() == "held", 10)
+        assert not server.release.is_set() and server.sent == received
+        assert window._install_worker is not None
+        assert panel.cancel_button.isEnabled()
+        server.release.set()
+
+        # 2. Parked in the offline verification: never "installed" yet.
+        assert pump_until(verifying.is_set, 30), "the verification never started"
+        assert pump_until(
+            lambda: panel.status.text() == "Verifying the model works offline…", 10), \
+            panel.status.text()
+        assert server.sent == TOTAL and not verified
+        assert "installed" not in panel.status.text()
+        assert not panel.cancel_button.isEnabled()
+        assert not window.install_model_button.isEnabled()
+        verified_release.set()
+
+        # 3. Installed only once the verification returned.
+        assert pump_until(lambda: window._install_worker is None, 30)
+        final = panel.status.text()
         assert "is installed and verified offline" in final, final
         assert verified, "installed without the offline verification"
         assert_files(window.app.whisper_model_directory("large-v3-turbo"))
-        if fail_model_info:
-            assert any("received (total not known)" in t for t in texts) or \
-                any("Verifying" in t for t in texts)
     finally:
+        server.release.set()
+        verified_release.set()
+        pump_until(lambda: window._install_worker is None, 30)
         window.close()
 
 

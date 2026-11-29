@@ -78,6 +78,56 @@ def test_transmission_is_stored_before_processing(app, fixture_wav):
         assert tx.audio_path and pathlib.Path(tx.audio_path).exists()
 
 
+def test_the_original_wav_is_flushed_to_disk_before_inference(config, store, fixture_wav,
+                                                               monkeypatch):
+    """Every recording's data and its folder entry have been fsync'd by the
+    time the transcription engine is called - for the recording it is given
+    and every other one captured so far - so inference never runs on audio
+    that exists only in a cache."""
+    import os
+
+    synced, attempted = set(), set()
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        info = os.fstat(fd)
+        attempted.add((info.st_dev, info.st_ino))
+        real_fsync(fd)
+        synced.add((info.st_dev, info.st_ino))
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    captured, checked = [], []
+
+    def on_disk(path):
+        # The file's data flushed; its folder entry flushed as far as the
+        # volume allows (some refuse an fsync on a directory).
+        info = os.stat(path)
+        folder = os.stat(os.path.dirname(path))
+        return ((info.st_dev, info.st_ino) in synced
+                and (folder.st_dev, folder.st_ino) in attempted)
+
+    class Recording(MockTranscriptionEngine):
+        def transcribe(self, audio, sample_rate, **kwargs):
+            # Recorded, not asserted here: the pipeline would catch it as an
+            # engine failure.
+            checked.append((len(captured), [tx.audio_path for tx in captured
+                                            if not on_disk(tx.audio_path)]))
+            return super().transcribe(audio, sample_rate, **kwargs)
+
+    app = BabelFishRApp(config=config, store=store)
+    app.events.subscribe(lambda event: captured.append(event.payload)
+                         if event.kind == "transmission" else None)
+    app.transcription = Recording()
+    app.translation = MockTranslationEngine()
+    app.start_session(replay_path=fixture_wav, name="durable")
+    app.run_replay()
+    app.stop_session()
+    assert len(captured) >= 2 and checked, "no inference ran"
+    assert all(count >= 1 for count, _ in checked), "inference before any recording"
+    assert all(not missing for _, missing in checked), \
+        f"given to inference before being flushed to disk: {checked}"
+
+
 def test_same_language_skips_translation(config, store, fixture_wav):
     app = BabelFishRApp(config=config, store=store)
     app.transcription = MockTranscriptionEngine()

@@ -3,10 +3,15 @@
 The original capture is written here byte-for-byte as received, before any
 resampling or normalisation.  Only the stdlib ``wave`` module is used so a
 minimal install can still record and play back.
+
+Both writers flush the file to disk (``fsync``) and then, as far as the
+volume allows, the folder entry that names it, before they return - so a
+recording handed on to transcription is already on disk.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import wave
 from typing import Tuple
@@ -14,19 +19,41 @@ from typing import Tuple
 import numpy as np
 
 
+def _sync_directory(directory: pathlib.Path) -> None:
+    """Flush a folder's entries to disk, where the volume supports it.
+
+    Best effort: some volumes (and every Windows folder) refuse an fsync on
+    a directory; the file's own data has been flushed either way."""
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def write_wav(path: str, samples: np.ndarray, sample_rate: int,
               bit_depth: int = 16) -> str:
-    """Write mono float samples (-1..1) as PCM WAV. Returns the path."""
+    """Write mono float samples (-1..1) as PCM WAV, flushed to disk with
+    its folder entry before returning. Returns the path."""
     if bit_depth not in (16, 24, 32):
         raise ValueError("bit_depth must be 16, 24 or 32")
     target = pathlib.Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     raw, width = _encode(samples, bit_depth)
-    with wave.open(str(target), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(width)
-        handle.setframerate(int(sample_rate))
-        handle.writeframes(raw)
+    with open(target, "wb") as stream:
+        with wave.open(stream, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(width)
+            handle.setframerate(int(sample_rate))
+            handle.writeframes(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(target.parent)
     return str(target)
 
 
@@ -41,7 +68,6 @@ def write_wav_atomic(path: str, samples: np.ndarray, sample_rate: int,
     creating a missing parent could recreate an ejected drive's path on the
     internal disk. Returns the path.
     """
-    import os
     import tempfile
 
     if bit_depth not in (16, 24, 32):
@@ -66,6 +92,7 @@ def write_wav_atomic(path: str, samples: np.ndarray, sample_rate: int,
         except OSError:
             pass
         raise
+    _sync_directory(target.parent)
     return str(target)
 
 

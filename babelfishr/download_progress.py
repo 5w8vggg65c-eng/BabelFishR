@@ -200,8 +200,14 @@ class _ProgressBar(_tqdm_base()):
         self.n += n
         if self._counts_bytes and n:
             self._tracker.add_bytes(int(n))
-        else:
-            self._tracker.check_cancelled()
+            return
+        if n and self.unit != "B":
+            # hf_thread_map's file counter: a file finished. A file boundary
+            # is always delivered, so its bytes reach the window even when
+            # they arrived inside the throttle interval and the transfer
+            # then stalls (it showed "0 B received" after two whole files).
+            self._tracker.update()
+        self._tracker.check_cancelled()
 
     def update_transfer(self, n=1):
         self._tracker.check_cancelled()

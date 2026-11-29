@@ -130,6 +130,55 @@ def profile(tmp_path, monkeypatch):
     return home
 
 
+def socket_attempts(monkeypatch):
+    """Record (and refuse) every Internet socket attempt in this process:
+    connect, connect_ex, create_connection, and name lookups for anything
+    but this machine. Checked with a control attempt before it is trusted."""
+    import socket
+
+    attempts = []
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+    real_lookup = socket.getaddrinfo
+    local = {"localhost", "127.0.0.1", "::1", None}
+
+    def internet(sock):
+        return sock.family in (socket.AF_INET, socket.AF_INET6)
+
+    def connect(sock, address):
+        if internet(sock):
+            attempts.append(("connect", address))
+            raise OSError("Internet access refused by the test")
+        return real_connect(sock, address)
+
+    def connect_ex(sock, address):
+        if internet(sock):
+            attempts.append(("connect_ex", address))
+            return 111
+        return real_connect_ex(sock, address)
+
+    def create_connection(address, *args, **kwargs):
+        attempts.append(("create_connection", address))
+        raise OSError("Internet access refused by the test")
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host not in local:
+            attempts.append(("getaddrinfo", host))
+            raise OSError("name lookup refused by the test")
+        return real_lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    # Control: a harmless attempt (TEST-NET-1, refused before any packet) is seen.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        with pytest.raises(OSError):
+            probe.connect(("192.0.2.1", 9))
+    assert attempts == [("connect", ("192.0.2.1", 9))], "the socket observer is not live"
+    attempts.clear()
+    return attempts
+
+
 def set_saved_mode(mode: OperatingMode):
     assert cli.main(["mode", "--set", mode.value]) == 0
 
@@ -444,13 +493,17 @@ def held_download(monkeypatch):
     from babelfishr.download_progress import DownloadCancelled
 
     state = types.SimpleNamespace(release=threading.Event(), started=threading.Event(),
-                                  honour_cancel=True, saw_cancel=False)
+                                  honour_cancel=True, saw_cancel=False,
+                                  cancel_seen=threading.Event(), log=None)
 
     def prepare_model(name, models_root, cancelled=None, **_kw):
         state.started.set()
         while not state.release.wait(0.01):
             if cancelled is not None and cancelled():
+                if not state.saw_cancel and state.log is not None:
+                    state.log.append(("download saw the cancel",))
                 state.saw_cancel = True
+                state.cancel_seen.set()
                 if state.honour_cancel:
                     raise DownloadCancelled("cancelled")
         raise OSError("stand-in network finished without a model")
@@ -532,6 +585,123 @@ def test_gui_quick_toggles_end_consistent(qt_app, window, held_download):
     assert window.shown_messages == []
 
 
+def test_gui_offline_requested_mid_download_is_saved_and_shown_only_after_it_stops(
+        qt_app, window, held_download, monkeypatch):
+    """The order comes from an event log, not from elapsed time: the menu
+    choice closes the gate and asks the download to stop at once; new
+    transfers are refused while the window still says Online / Setup and
+    that a switch is pending; the download sees the cancel and ends; only
+    then is Offline Field Use saved, and only then shown. Afterwards the
+    visible state and the transfer policy agree, the saved mode is what a
+    restart shows, and with the stand-in network back nothing refused or
+    cancelled runs."""
+    from babelfishr.config import Config
+    from babelfishr.preparation import install_language
+    from babelfishr.storage import Store
+    from babelfishr.ui.main_window import MainWindow
+    from babelfishr.ui.workers import install_model_job
+
+    offline = OperatingMode.FIELD_OFFLINE
+    owner, log = registry(), []
+    held_download.log = log
+    real_end = owner._end
+
+    def end(handle):
+        log.append(("transfer ended", handle.description))   # before it is gone
+        real_end(handle)
+
+    real_save = Config.save
+
+    def save(self, *args, **kwargs):
+        log.append(("saved", self.mode))
+        return real_save(self, *args, **kwargs)
+
+    real_badge = window._refresh_mode_badge
+
+    def badge():
+        real_badge()
+        log.append(("shown", window.mode_button.text()))
+
+    monkeypatch.setattr(owner, "_end", end)
+    monkeypatch.setattr(Config, "save", save)
+    monkeypatch.setattr(window, "_refresh_mode_badge", badge)
+    held_download.honour_cancel = False
+    _start_held_install(qt_app, window, held_download)
+    worker = window._install_worker
+    spies = NetworkSpies(monkeypatch)            # any network call fails the test
+    sockets = socket_attempts(monkeypatch)       # and any socket attempt is seen
+
+    log.append(("requested",))
+    window.mode_actions[offline.value].trigger()
+    # At once, before the event loop turns: the gate is closed, the running
+    # download has been asked to stop, and nothing new may start.
+    assert owner.restricted
+    assert [t.cancel_requested for t in owner.active()] == [True]
+    with pytest.raises(OfflineViolation):
+        install_model_job(window.app.config, TURBO)
+    with pytest.raises(OfflineViolation):
+        install_language("es", "en", OperatingMode.ONLINE_SETUP)
+    window._install_model(TURBO)
+    assert window._install_worker is worker, "a second install started"
+    # The window says what is true: still Online / Setup, Offline pending.
+    assert window.app.mode is OperatingMode.ONLINE_SETUP
+    assert saved_mode(window.app) == OperatingMode.ONLINE_SETUP.value
+    assert "OFFLINE" not in window.mode_button.text()
+    assert window.mode_actions[OperatingMode.ONLINE_SETUP.value].isChecked()
+    assert "Turning on Offline Field Use once the download" in window.mode_button.toolTip()
+    assert not window.install_model_button.isEnabled()
+    assert held_download.cancel_seen.wait(10), "the cancel never reached the download"
+    assert pump_until(qt_app, lambda: window.mode_button.toolTip().startswith(
+        "Turning on Offline Field Use"))                   # still pending
+    assert window.app.mode is OperatingMode.ONLINE_SETUP and owner.busy
+
+    held_download.honour_cancel = True             # the cancel now takes effect
+    assert pump_until(qt_app, lambda: window.app.mode is offline)
+    assert pump_until(qt_app, lambda: window._install_worker is None)
+
+    def first(match):
+        return next((i for i, entry in enumerate(log) if match(entry)), None)
+
+    requested = first(lambda e: e == ("requested",))
+    saw = first(lambda e: e[0] == "download saw the cancel")
+    ended = first(lambda e: e[0] == "transfer ended")
+    saved = first(lambda e: e == ("saved", offline.value))
+    shown = first(lambda e: e[0] == "shown" and "OFFLINE FIELD USE" in e[1])
+    assert None not in (requested, saw, ended, saved, shown), log
+    assert requested < saw < ended < saved < shown, log
+    assert not any(e[0] == "shown" and "OFFLINE" in e[1] for e in log[:ended]), log
+
+    # Visible state and transfer policy agree.
+    assert not owner.restricted and not owner.busy
+    assert "OFFLINE FIELD USE" in window.mode_button.text()
+    assert window.mode_actions[offline.value].isChecked()
+    assert saved_mode(window.app) == offline.value
+    assert not window.install_model_button.isEnabled()
+    assert "cancelled" in window.install_panel.status.text()
+    with pytest.raises(OfflineViolation):
+        install_model_job(window.app.config, TURBO)
+
+    # A restart shows the saved mode and keeps the same policy.
+    reloaded = Config.load(str(window.app.config.settings_path()))
+    assert reloaded.operating_mode() is offline
+    restarted_store = Store(reloaded.database, recordings_dir=reloaded.recording.directory)
+    restarted = MainWindow(BabelFishRApp(config=reloaded, store=restarted_store))
+    try:
+        assert "OFFLINE FIELD USE" in restarted.mode_button.text()
+        assert restarted.mode_actions[offline.value].isChecked()
+        assert not restarted.install_model_button.isEnabled()
+        # The stand-in network is back (its routes answer again, and still
+        # record): nothing refused or cancelled earlier is retried.
+        back = NetworkSpies(monkeypatch)
+        restarted.app.readiness(run_smoke_tests=True)
+        pump(qt_app)
+        assert back.calls == [] and spies.calls == []
+        assert not owner.active() and restarted._install_worker is None
+        assert sockets == [], f"Internet socket attempts: {sockets}"
+    finally:
+        restarted.close()
+
+
 @pytest.mark.parametrize("mode", RESTRICTED)
 def test_gui_transfers_make_no_network_call_in_restricted_modes(
         qt_app, window, monkeypatch, mode):
@@ -564,7 +734,7 @@ def held_engine_download(monkeypatch):
     state = types.SimpleNamespace(release=threading.Event(),
                                   started=threading.Event(),
                                   honour_cancel=True, saw_cancel=False,
-                                  outcome=None)
+                                  cancel_seen=threading.Event(), outcome=None)
 
     def prepare_model(name, models_root, local_files_only=False,
                       cancelled=None, **_kw):
@@ -573,6 +743,7 @@ def held_engine_download(monkeypatch):
         while not state.release.wait(0.01):
             if cancelled is not None and cancelled():
                 state.saw_cancel = True
+                state.cancel_seen.set()
                 if state.honour_cancel:
                     raise DownloadCancelled("cancelled")
         raise OSError("stand-in network finished without a model")
@@ -612,8 +783,10 @@ def test_engine_download_holds_the_switch_until_cancelled(app, held_engine_downl
     held_engine_download.honour_cancel = False         # not yet
     transition = app.request_mode(mode.value, timeout=10)
     assert transition.pending
-    time.sleep(0.05)
-    assert held_engine_download.saw_cancel, "the owner's cancel did not reach it"
+    # Asked at the request itself; seen by the download at its next check.
+    assert [t.cancel_requested for t in registry().active()] == [True]
+    assert held_engine_download.cancel_seen.wait(10), \
+        "the owner's cancel did not reach it"
     assert app.mode is OperatingMode.ONLINE_SETUP
     assert saved_mode(app) == OperatingMode.ONLINE_SETUP.value
     held_engine_download.honour_cancel = True
