@@ -1,0 +1,2 @@
+bfrcal-ctl[3192] dns bfrcal-nx-1529224.example.com -> nodename nor servname provided, or not known
+exit status 1

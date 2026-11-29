@@ -25,11 +25,24 @@ code.
    and then used offline; export; and in the window, a model download in
    Online / Setup with Offline Field Use chosen while it runs (driven through
    macOS accessibility - `ui.js`).
+   That download is paced (dummynet: inbound TCP from port 443, about 5 MB/s,
+   during S5 only) so it is still running at the click; a control `curl`
+   fetch of the same file, unpaced and paced, shows whether the pacing took.
+   `sampler.py` records the model bytes in the profile and the app's packets
+   twice a second; the mode control is located before the download starts;
+   the control's DNS and TCP attempts bracket the switch; tcpdump's own
+   counters (SIGINFO) give the capture's loss per window.
 5. `run.sh outage` takes the runner's network interface down and up while that
    app keeps running, with the control showing the loss and the return.
 
 Each step is bracketed by marks in `timeline.tsv` and by a marker datagram
-from `bfrcal-mark`, so the capture carries the same boundaries. `analyze.py`
+from `bfrcal-mark`, so the capture carries the same boundaries; `ctl-` marks
+bracket the harness's own actions without starting a phase. `analyze.py`
 keeps only the lines that concern the test's own processes; other processes
-on the runner appear as packet counts by name. Raw captures stay on the
-runner.
+on the runner appear as packet counts by name. Resolver lines are classified
+(`dns-classified.tsv`): only a new query or registration counts as a
+request; the opening or teardown of a resolver connection is reported apart,
+and an operation it does not know is listed for review. The raw resolver log
+is kept (`resolver-raw.log`); the raw capture stays on the runner.
+`test_analyze.py` checks the analysis against run 12's saved record
+(`fixtures/run12`).

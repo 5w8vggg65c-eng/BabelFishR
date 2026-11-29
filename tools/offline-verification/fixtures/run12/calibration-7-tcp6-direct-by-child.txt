@@ -1,0 +1,3 @@
+bfrcal-ctl[3858] spawned /Users/runner/work/_temp/bfrcal/bfrcal-child as 3859
+bfrcal-child[3859] tcp 2001:db8::1:9 -> not connected: No route to host
+exit status 1

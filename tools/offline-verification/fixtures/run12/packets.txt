@@ -1,0 +1,98 @@
+1795949071.753161 (en0, proc bfrcal-mark:3116, svc BE, out, so) IP 192.168.64.6.55031 > 192.0.2.1.9: UDP, length 22
+1795949071.804958 (en0, proc bfrcal-mark:3131, svc BE, out, so) IP 192.168.64.6.56475 > 192.0.2.1.9: UDP, length 51
+1795949071.830416 (en0, proc bfrcal-mark:3141, svc BE, out, so) IP 192.168.64.6.51846 > 192.0.2.1.9: UDP, length 29
+1795949071.873925 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:3146, svc BE, out, so) IP 192.168.64.6.56094 > 192.168.64.1.53: 20750+ A? example.com. (29)
+1795949071.890690 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:3146, svc BE, in, so) IP 192.168.64.1.53 > 192.168.64.6.56094: 20750 2/0/0 A 104.20.23.154, A 172.66.147.243 (61)
+1795949074.986590 (en0, proc bfrcal-mark:3177, svc BE, out, so) IP 192.168.64.6.58010 > 192.0.2.1.9: UDP, length 27
+1795949075.014574 (en0, proc bfrcal-mark:3187, svc BE, out, so) IP 192.168.64.6.62066 > 192.0.2.1.9: UDP, length 29
+1795949075.040857 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:3192, svc BE, out, so) IP 192.168.64.6.63476 > 192.168.64.1.53: 31724+ A? bfrcal-nx-1529224.example.com. (47)
+1795949075.062844 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:3192, svc BE, in, so) IP 192.168.64.1.53 > 192.168.64.6.63476: 31724 0/1/0 (109)
+1795949078.190637 (en0, proc bfrcal-mark:3235, svc BE, out, so) IP 192.168.64.6.63312 > 192.0.2.1.9: UDP, length 27
+1795949078.228917 (en0, proc bfrcal-mark:3245, svc BE, out, so) IP 192.168.64.6.53087 > 192.0.2.1.9: UDP, length 29
+1795949078.272965 (en0, proc bfrcal-ctl:3250, svc BE, out, so) IP 192.168.64.6.49186 > 104.20.23.154.80: Flags [SEW], seq 2238198220, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 3144910625 ecr 0,sackOK,eol], length 0
+1795949078.275906 (en0, proc kernel_task:0, eproc bfrcal-ctl:3250, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49186: Flags [S.E], seq 2921725659, ack 2238198221, win 65535, options [mss 1400,sackOK,TS val 2882916361 ecr 3144910625,nop,wscale 13], length 0
+1795949078.276080 (en0, proc bfrcal-ctl:3250, svc CTL, out, so) IP 192.168.64.6.49186 > 104.20.23.154.80: Flags [.], ack 1, win 2061, options [nop,nop,TS val 3144910628 ecr 2882916361], length 0
+1795949078.276149 (en0, proc bfrcal-ctl:3250, svc BE, out, so) IP 192.168.64.6.49186 > 104.20.23.154.80: Flags [P.], seq 1:39, ack 1, win 2061, options [nop,nop,TS val 3144910628 ecr 2882916361], length 38: HTTP: HEAD / HTTP/1.0
+1795949078.278324 (en0, proc kernel_task:0, eproc bfrcal-ctl:3250, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49186: Flags [.], ack 39, win 16, options [nop,nop,TS val 2882916364 ecr 3144910628], length 0
+1795949078.282947 (en0, proc kernel_task:0, eproc bfrcal-ctl:3250, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49186: Flags [P.], seq 1:315, ack 39, win 16, options [nop,nop,TS val 2882916369 ecr 3144910628], length 314: HTTP: HTTP/1.1 200 OK
+1795949078.282995 (en0, proc bfrcal-ctl:3250, svc CTL, out, so) IP 192.168.64.6.49186 > 104.20.23.154.80: Flags [.], ack 315, win 2057, options [nop,nop,TS val 3144910635 ecr 2882916369], length 0
+1795949078.283164 (en0, proc bfrcal-ctl:3250, svc BE, out, so) IP 192.168.64.6.49186 > 104.20.23.154.80: Flags [F.], seq 39, ack 315, win 2057, options [nop,nop,TS val 3144910635 ecr 2882916369], length 0
+1795949078.283711 (en0, proc kernel_task:0, eproc bfrcal-ctl:3250, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49186: Flags [F.], seq 315, ack 39, win 16, options [nop,nop,TS val 2882916369 ecr 3144910628], length 0
+1795949078.286192 (en0, proc kernel_task:0, eproc bfrcal-ctl:3250, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49186: Flags [.], ack 40, win 16, options [nop,nop,TS val 2882916372 ecr 3144910635], length 0
+1795949081.491653 (en0, proc bfrcal-mark:3482, svc BE, out, so) IP 192.168.64.6.51279 > 192.0.2.1.9: UDP, length 27
+1795949081.591911 (en0, proc bfrcal-mark:3498, svc BE, out, so) IP 192.168.64.6.62856 > 192.0.2.1.9: UDP, length 40
+1795949081.709642 (en0, proc bfrcal-child:3504, svc BE, out, so) IP 192.168.64.6.49188 > 192.0.2.1.9: Flags [SEW], seq 2449335511, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 798358355 ecr 0,sackOK,eol], length 0
+1795949082.711132 (en0, proc bfrcal-child:3504, svc BE, out, re, so) IP 192.168.64.6.49188 > 192.0.2.1.9: Flags [S], seq 2449335511, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 798359356 ecr 0,sackOK,eol], length 0
+1795949083.713566 (en0, proc bfrcal-child:3504, svc BE, out, re, so) IP 192.168.64.6.49188 > 192.0.2.1.9: Flags [S], seq 2449335511, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 798360359 ecr 0,sackOK,eol], length 0
+1795949087.870528 (en0, proc bfrcal-mark:3556, svc BE, out, so) IP 192.168.64.6.51878 > 192.0.2.1.9: UDP, length 38
+1795949087.896548 (en0, proc bfrcal-mark:3566, svc BE, out, so) IP 192.168.64.6.59322 > 192.0.2.1.9: UDP, length 29
+1795949087.921017 (en0, proc bfrcal-child:3572, svc BE, out, so) IP 192.168.64.6.63056 > 192.0.2.1.9: UDP, length 18
+1795949091.143292 (en0, proc bfrcal-mark:3795, svc BE, out, so) IP 192.168.64.6.56766 > 192.0.2.1.9: UDP, length 27
+1795949091.166415 (en0, proc bfrcal-mark:3805, svc BE, out, so) IP 192.168.64.6.51425 > 192.0.2.1.9: UDP, length 29
+1795949091.193110 (en0, proc mDNSResponder:189, eproc bfrcal-child:3811, svc BE, out, so) IP 192.168.64.6.56140 > 192.168.64.1.53: 50447+ A? example.org. (29)
+1795949091.215222 (en0, proc mDNSResponder:189, eproc bfrcal-child:3811, svc BE, in, so) IP 192.168.64.1.53 > 192.168.64.6.56140: 50447 2/0/0 A 172.66.157.237, A 104.20.26.136 (61)
+1795949094.441531 (en0, proc bfrcal-mark:3843, svc BE, out, so) IP 192.168.64.6.51732 > 192.0.2.1.9: UDP, length 27
+1795949094.466872 (en0, proc bfrcal-mark:3853, svc BE, out, so) IP 192.168.64.6.60645 > 192.0.2.1.9: UDP, length 37
+1795949097.659651 (en0, proc bfrcal-mark:3887, svc BE, out, so) IP 192.168.64.6.62579 > 192.0.2.1.9: UDP, length 35
+1795949097.727133 (en0, proc bfrcal-mark:3898, svc BE, out, so) IP 192.168.64.6.52184 > 192.0.2.1.9: UDP, length 27
+1795949100.768647 (en0, proc bfrcal-mark:4065, svc BE, out, so) IP 192.168.64.6.64366 > 192.0.2.1.9: UDP, length 25
+1795949100.793795 (en0, proc bfrcal-mark:4085, svc BE, out, so) IP 192.168.64.6.49961 > 192.0.2.1.9: UDP, length 42
+1795949112.581215 (en0, proc bfrcal-mark:4447, svc BE, out, so) IP 192.168.64.6.50132 > 192.0.2.1.9: UDP, length 40
+1795949227.743645 (en0, proc bfrcal-mark:7970, svc BE, out, so) IP 192.168.64.6.59459 > 192.0.2.1.9: UDP, length 11
+1795949227.770131 (en0, proc bfrcal-mark:7981, svc BE, out, so) IP 192.168.64.6.49181 > 192.0.2.1.9: UDP, length 53
+1795949227.795752 (en0, proc bfrcal-mark:7991, svc BE, out, so) IP 192.168.64.6.56629 > 192.0.2.1.9: UDP, length 29
+1795949228.832926 (en0, proc bfrcal-mark:8010, svc BE, out, so) IP 192.168.64.6.62406 > 192.0.2.1.9: UDP, length 32
+1795949229.202172 (en0, proc bfrcal-mark:8021, svc BE, out, so) IP 192.168.64.6.53686 > 192.0.2.1.9: UDP, length 11
+1795949229.227350 (en0, proc bfrcal-mark:8034, svc BE, out, so) IP 192.168.64.6.61427 > 192.0.2.1.9: UDP, length 32
+1795949229.531663 (en0, proc bfrcal-mark:8050, svc BE, out, so) IP 192.168.64.6.61007 > 192.0.2.1.9: UDP, length 35
+1795949229.569202 (en0, proc bfrcal-mark:8062, svc BE, out, so) IP 192.168.64.6.58223 > 192.0.2.1.9: UDP, length 38
+1795949229.615773 (en0, proc bfrcal-mark:8073, svc BE, out, so) IP 192.168.64.6.54969 > 192.0.2.1.9: UDP, length 26
+1795949338.190654 (en0, proc bfrcal-mark:11530, svc BE, out, so) IP 192.168.64.6.55511 > 192.0.2.1.9: UDP, length 42
+1795949341.836899 (en0, proc mDNSResponder:189, eproc BabelFishR:8067, svc BE, out, so) IP 192.168.64.6.64125 > 192.168.64.1.53: 3683+ A? huggingface.co. (32)
+1795949341.858820 (en0, proc mDNSResponder:189, eproc BabelFishR:8067, svc BE, in, so) IP 192.168.64.1.53 > 192.168.64.6.64125: 3683 4/0/0 A 108.138.246.79, A 108.138.246.71, A 108.138.246.67, A 108.138.246.85 (96)
+1795949341.861443 (en0, proc BabelFishR:8067, svc BE, out, so) IP 192.168.64.6.49206 > 108.138.246.79.443: Flags [SEW], seq 150237618, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 2941381939 ecr 0,sackOK,eol], length 0
+1795949342.509160 (en0, proc mDNSResponder:189, eproc BabelFishR:8067, svc BE, out, so) IP 192.168.64.6.49650 > 192.168.64.1.53: 9100+ A? us.aws.cdn.hf.co. (34)
+1795949365.964847 (en0, proc kernel_task:0, eproc BabelFishR:8067, svc BE, in, so) IP 108.138.246.79.443 > 192.168.64.6.49206: Flags [F.], seq 952944, ack 7630, win 164, options [nop,nop,TS val 813579444 ecr 2941406040], length 0
+1795949365.965510 (en0, proc BabelFishR:8067, svc CTL, out, so) IP 192.168.64.6.49206 > 108.138.246.79.443: Flags [.], ack 952945, win 19698, options [nop,nop,TS val 2941406042 ecr 813579444], length 0
+1795949425.560549 (en0, proc BabelFishR:8067, eproc BabelFishR:8067, svc BE, in, so) IP 44.254.202.93.443 > 192.168.64.6.49207: Flags [P.], seq 3091448948:3091448972, ack 1954, win 8, options [nop,nop,TS val 555411475 ecr 2955661127], length 24
+1795949425.560550 (en0, proc BabelFishR:8067, eproc BabelFishR:8067, svc BE, in, so) IP 44.254.202.93.443 > 192.168.64.6.49207: Flags [F.], seq 3091448972, ack 1954, win 8, options [nop,nop,TS val 555411475 ecr 2955661127], length 0
+1795949425.560677 (en0, proc BabelFishR:8067, svc CTL, out, so) IP 192.168.64.6.49207 > 44.254.202.93.443: Flags [.], ack 3091448973, win 65535, options [nop,nop,TS val 2955720730 ecr 555411475], length 0
+1795949595.867765 (en0, proc bfrcal-mark:19778, svc BE, out, so) IP 192.168.64.6.63854 > 192.0.2.1.9: UDP, length 83
+1795949595.900606 (en0, proc bfrcal-mark:19788, svc BE, out, so) IP 192.168.64.6.64700 > 192.0.2.1.9: UDP, length 28
+1795949596.024227 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:19793, svc BE, out, so) IP 192.168.64.6.63393 > 192.168.64.1.53: 64310+ A? example.com. (29)
+1795949596.039835 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:19793, svc BE, in, so) IP 192.168.64.1.53 > 192.168.64.6.63393: 64310 2/0/0 A 172.66.147.243, A 104.20.23.154 (61)
+1795949596.054069 (en0, proc bfrcal-ctl:19794, svc BE, out, so) IP 192.168.64.6.49218 > 172.66.147.243.80: Flags [SEW], seq 96377658, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 2655263099 ecr 0,sackOK,eol], length 0
+1795949596.058416 (en0, proc bfrcal-ctl:19794, eproc bfrcal-ctl:19794, svc BE, in, so) IP 172.66.147.243.80 > 192.168.64.6.49218: Flags [S.E], seq 3112628345, ack 96377659, win 65535, options [mss 1400,sackOK,TS val 2297300538 ecr 2655263099,nop,wscale 13], length 0
+1795949596.058475 (en0, proc bfrcal-ctl:19794, svc CTL, out, so) IP 192.168.64.6.49218 > 172.66.147.243.80: Flags [.], ack 1, win 2061, options [nop,nop,TS val 2655263104 ecr 2297300538], length 0
+1795949596.058543 (en0, proc bfrcal-ctl:19794, svc BE, out, so) IP 192.168.64.6.49218 > 172.66.147.243.80: Flags [P.], seq 1:39, ack 1, win 2061, options [nop,nop,TS val 2655263104 ecr 2297300538], length 38: HTTP: HEAD / HTTP/1.0
+1795949596.065058 (en0, proc bfrcal-ctl:19794, eproc bfrcal-ctl:19794, svc BE, in, so) IP 172.66.147.243.80 > 192.168.64.6.49218: Flags [.], ack 39, win 16, options [nop,nop,TS val 2297300545 ecr 2655263104], length 0
+1795949596.073135 (en0, proc bfrcal-ctl:19794, eproc bfrcal-ctl:19794, svc BE, in, so) IP 172.66.147.243.80 > 192.168.64.6.49218: Flags [P.], seq 1:315, ack 39, win 16, options [nop,nop,TS val 2297300554 ecr 2655263104], length 314: HTTP: HTTP/1.1 200 OK
+1795949596.073198 (en0, proc bfrcal-ctl:19794, svc CTL, out, so) IP 192.168.64.6.49218 > 172.66.147.243.80: Flags [.], ack 315, win 2057, options [nop,nop,TS val 2655263118 ecr 2297300554], length 0
+1795949596.073313 (en0, proc bfrcal-ctl:19794, svc BE, out, so) IP 192.168.64.6.49218 > 172.66.147.243.80: Flags [F.], seq 39, ack 315, win 2057, options [nop,nop,TS val 2655263119 ecr 2297300554], length 0
+1795949596.073816 (en0, proc bfrcal-ctl:19794, eproc bfrcal-ctl:19794, svc BE, in, so) IP 172.66.147.243.80 > 192.168.64.6.49218: Flags [F.], seq 315, ack 39, win 16, options [nop,nop,TS val 2297300554 ecr 2655263104], length 0
+1795949596.073926 (en0, proc bfrcal-ctl:19794, svc BE, out, so) IP 192.168.64.6.49218 > 172.66.147.243.80: Flags [F.], seq 39, ack 316, win 2057, options [nop,nop,TS val 2655263119 ecr 2297300554], length 0
+1795949596.075407 (en0, proc kernel_task:0, eproc bfrcal-ctl:19794, svc BE, in, so) IP 172.66.147.243.80 > 192.168.64.6.49218: Flags [.], ack 40, win 16, options [nop,nop,TS val 2297300556 ecr 2655263119], length 0
+1795949596.112922 (en0, proc bfrcal-child:19796, svc BE, out, so) IP 192.168.64.6.49219 > 192.0.2.1.9: Flags [SEW], seq 1102019135, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 554553271 ecr 0,sackOK,eol], length 0
+1795949597.122118 (en0, proc bfrcal-child:19796, svc BE, out, re, so) IP 192.168.64.6.49219 > 192.0.2.1.9: Flags [S], seq 1102019135, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 554554280 ecr 0,sackOK,eol], length 0
+1795949600.225662 (en0, proc bfrcal-mark:20095, svc BE, out, so) IP 192.168.64.6.59767 > 192.0.2.1.9: UDP, length 26
+1795949600.275522 (en0, proc bfrcal-mark:20118, svc BE, out, so) IP 192.168.64.6.51857 > 192.0.2.1.9: UDP, length 24
+1795949636.558357 (en0, proc bfrcal-mark:21423, svc BE, out, so) IP 192.168.64.6.53390 > 192.0.2.1.9: UDP, length 29
+1795949636.619634 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:21428, svc BE, out, so) IP 192.168.64.6.62403 > 192.168.64.1.53: 3700+ A? example.com. (29)
+1795949636.637514 (en0, proc mDNSResponder:189, eproc bfrcal-ctl:21428, svc BE, in, so) IP 192.168.64.1.53 > 192.168.64.6.62403: 3700 2/0/0 A 104.20.23.154, A 172.66.147.243 (61)
+1795949636.658339 (en0, proc bfrcal-ctl:21429, svc BE, out, so) IP 192.168.64.6.49222 > 104.20.23.154.80: Flags [SEW], seq 4146735554, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 2627894262 ecr 0,sackOK,eol], length 0
+1795949636.660663 (en0, proc kernel_task:0, eproc bfrcal-ctl:21429, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49222: Flags [S.E], seq 4066226200, ack 4146735555, win 65535, options [mss 1400,sackOK,TS val 4015071976 ecr 2627894262,nop,wscale 13], length 0
+1795949636.660827 (en0, proc bfrcal-ctl:21429, svc CTL, out, so) IP 192.168.64.6.49222 > 104.20.23.154.80: Flags [.], ack 1, win 2061, options [nop,nop,TS val 2627894265 ecr 4015071976], length 0
+1795949636.660908 (en0, proc bfrcal-ctl:21429, svc BE, out, so) IP 192.168.64.6.49222 > 104.20.23.154.80: Flags [P.], seq 1:39, ack 1, win 2061, options [nop,nop,TS val 2627894265 ecr 4015071976], length 38: HTTP: HEAD / HTTP/1.0
+1795949636.662915 (en0, proc kernel_task:0, eproc bfrcal-ctl:21429, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49222: Flags [.], ack 39, win 16, options [nop,nop,TS val 4015071978 ecr 2627894265], length 0
+1795949636.670551 (en0, proc kernel_task:0, eproc bfrcal-ctl:21429, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49222: Flags [P.], seq 1:315, ack 39, win 16, options [nop,nop,TS val 4015071986 ecr 2627894265], length 314: HTTP: HTTP/1.1 200 OK
+1795949636.670648 (en0, proc bfrcal-ctl:21429, svc CTL, out, so) IP 192.168.64.6.49222 > 104.20.23.154.80: Flags [.], ack 315, win 2057, options [nop,nop,TS val 2627894275 ecr 4015071986], length 0
+1795949636.670991 (en0, proc bfrcal-ctl:21429, svc BE, out, so) IP 192.168.64.6.49222 > 104.20.23.154.80: Flags [F.], seq 39, ack 315, win 2057, options [nop,nop,TS val 2627894275 ecr 4015071986], length 0
+1795949636.671821 (en0, proc kernel_task:0, eproc bfrcal-ctl:21429, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49222: Flags [F.], seq 315, ack 39, win 16, options [nop,nop,TS val 4015071987 ecr 2627894265], length 0
+1795949636.672816 (en0, proc kernel_task:0, eproc bfrcal-ctl:21429, svc BE, in, so) IP 104.20.23.154.80 > 192.168.64.6.49222: Flags [.], ack 40, win 16, options [nop,nop,TS val 4015071988 ecr 2627894275], length 0
+1795949636.682873 (en0, proc bfrcal-child:21431, svc BE, out, so) IP 192.168.64.6.49223 > 192.0.2.1.9: Flags [SEW], seq 1053146375, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 1220183482 ecr 0,sackOK,eol], length 0
+1795949637.683566 (en0, proc bfrcal-child:21431, svc BE, out, re, so) IP 192.168.64.6.49223 > 192.0.2.1.9: Flags [S], seq 1053146375, win 65535, options [mss 1460,nop,wscale 6,nop,nop,TS val 1220184483 ecr 0,sackOK,eol], length 0
+1795949640.955772 (en0, proc bfrcal-mark:21473, svc BE, out, so) IP 192.168.64.6.65347 > 192.0.2.1.9: UDP, length 27
+1795949641.010105 (en0, proc bfrcal-mark:21489, svc BE, out, so) IP 192.168.64.6.59841 > 192.0.2.1.9: UDP, length 24
+1795949732.668550 (en0, proc bfrcal-mark:24365, svc BE, out, so) IP 192.168.64.6.51297 > 192.0.2.1.9: UDP, length 11
+1795949734.396615 (en0, proc bfrcal-mark:24419, svc BE, out, so) IP 192.168.64.6.62746 > 192.0.2.1.9: UDP, length 22
+1795949739.851747 (en0, proc bfrcal-mark:24694, svc BE, out, so) IP 192.168.64.6.62472 > 192.0.2.1.9: UDP, length 23

@@ -84,10 +84,16 @@ jobs:
           tools/offline-verification/run.sh stop
           # The evidence is printed even if the analysis fails; the step still fails then.
           rc=0
-          python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw" || rc=$?
+          python3 tools/offline-verification/analyze.py "$EVIDENCE" "$RUNNER_TEMP/offline-raw" --annotate || rc=$?
           tools/offline-verification/run.sh show
           hdiutil detach "$RUNNER_TEMP/dmg" || true
           exit "$rc"
+
+      # The analysis against run 12's saved record (fixtures/run12): its one
+      # flagged resolver line is a teardown, its real lookups still count.
+      - name: Analysis regression check (run 12 record)
+        if: always()
+        run: python3 tools/offline-verification/test_analyze.py
 
       - name: Upload the evidence
         if: always()

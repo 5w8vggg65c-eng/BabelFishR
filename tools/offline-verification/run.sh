@@ -11,12 +11,19 @@
 #
 # Observers (raw output stays on the runner, in $RUNNER_TEMP/offline-raw; the
 # analysis keeps only what concerns the test's own processes):
-#   tcpdump on pktap with per-packet process metadata (-k), every interface;
+#   tcpdump on pktap with per-packet process metadata (-k), every interface,
+#   and its own drop counters on request (SIGINFO, see loss());
 #   mDNSResponder's unified log (DNS and Bonjour requests name their client);
 #   a process table every second (the app's helpers are its descendants).
 # Every step writes what it did and when (timeline.tsv, plus a marker
 # datagram from a process named bfrcal-mark, so the capture carries the same
-# boundaries). A failing step is recorded and the run goes on.
+# boundaries). A failing step is recorded and the run goes on. Marks starting
+# "ctl-" bracket the harness's own control actions and do not start a phase.
+#
+# S5's transfer is paced (dummynet, inbound TCP from port 443 only, S5 only)
+# so the Large v3 download is still running when Offline Field Use is chosen;
+# sampler.py records the model bytes on disk and the app's packets twice a
+# second throughout.
 set -u
 H="$(cd "$(dirname "$0")" && pwd)"
 EVID="${EVIDENCE:?}"
@@ -26,6 +33,14 @@ PROFILES="$RUNNER_TEMP/profiles"
 EXE="${APP:?}/Contents/MacOS/BabelFishR"
 STATE="$EVID/state.env"
 mkdir -p "$EVID" "$RAW" "$CAL" "$PROFILES"
+
+# S5's pace: about 5 MB/s, so the 3.1 GB model needs about 10 minutes while
+# the switch comes well inside the first minute. The pacing control fetches
+# 16 MB of that same pinned file (model_pins.py) with curl, unpaced and paced.
+PACE_RATE="40Mbit/s"
+PACE_MAX_BPS=8000000
+PACE_URL="https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/model.bin"
+PACE_ANCHOR="com.apple/bfr-pace"
 
 now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
 say() { printf '%s %s\n' "$(now)" "$*" | tee -a "$EVID/run-log.txt"; }
@@ -37,6 +52,110 @@ mark() {   # one line per mark: run 11 put a newline in a label, which broke the
   say "MARK $label"
 }
 remember() { echo "$1=$2" >> "$STATE"; }
+
+loss() {   # loss LABEL: the capture's own counters now, for per-window loss
+  # tcpdump prints "N packets captured, M received by filter, K dropped by
+  # kernel" on SIGINFO. Both writers append to the same file, so each
+  # request line is followed by its answer.
+  printf 'STATS-REQUEST %s %s\n' "$(now)" "$1" >> "$RAW/tcpdump.err"
+  sudo -n pkill -INFO -x tcpdump
+  sleep 0.3
+}
+
+# --- pacing (S5 only) ------------------------------------------------------------
+pace_probe() {   # pace_probe LABEL: the control's 16 MB fetch from the model's host
+  mark "ctl-pace-$1-start"
+  curl -sS -L -r 0-16777215 -o /dev/null --max-time 60 \
+    -w 'http %{http_code} bytes %{size_download} seconds %{time_total} rate %{speed_download}\n' \
+    "$PACE_URL" > "$EVID/pace-$1.txt" 2>&1
+  echo "exit status $?" >> "$EVID/pace-$1.txt"
+  mark "ctl-pace-$1-end"
+}
+
+pace_rate() {   # pace_rate LABEL: that fetch's rate in bytes per second, or nothing
+  awk '/^http /{ printf "%d\n", $8 }' "$EVID/pace-$1.txt" 2>/dev/null | tail -1
+}
+
+pace_rules() {   # (re)load the anchor's one rule and show what pf holds
+  echo "dummynet in quick proto tcp from any port 443 to any pipe 1" \
+    | sudo -n pfctl -a "$PACE_ANCHOR" -f - 2>&1
+  sudo -n pfctl -a "$PACE_ANCHOR" -s dummynet 2>&1
+}
+
+pace_on() {   # pace S5's inbound HTTPS; 0 when the control's fetch shows it paced
+  local rate token
+  {
+    echo "== dnctl pipe"
+    sudo -n dnctl pipe 1 config bw "$PACE_RATE" queue 100 2>&1 \
+      || sudo -n dnctl pipe 1 config bw "$PACE_RATE" 2>&1
+    sudo -n dnctl list 2>&1
+    echo "== method 1: anchor $PACE_ANCHOR under the loaded ruleset"
+    pace_rules
+    sudo -n pfctl -E 2>&1
+  } >> "$EVID/pace.txt" 2>&1
+  token="$(awk '/Token/{ print $NF }' "$EVID/pace.txt" | tail -1)"
+  remember PF_TOKEN "$token"
+  remember PACED yes
+  pace_probe paced-1
+  rate="$(pace_rate paced-1)"
+  echo "paced fetch (method 1): ${rate:-?} B/s" >> "$EVID/pace.txt"
+  if [ -n "$rate" ] && [ "$rate" -gt 0 ] && [ "$rate" -lt "$PACE_MAX_BPS" ]; then return 0; fi
+  {
+    echo "== method 2: /etc/pf.conf reloaded (its dummynet-anchor \"com.apple/*\"), then the anchor"
+    grep -nE 'anchor' /etc/pf.conf
+    sudo -n pfctl -f /etc/pf.conf 2>&1
+    pace_rules
+    sudo -n pfctl -s info 2>&1 | head -3
+  } >> "$EVID/pace.txt" 2>&1
+  pace_probe paced-2
+  rate="$(pace_rate paced-2)"
+  echo "paced fetch (method 2): ${rate:-?} B/s" >> "$EVID/pace.txt"
+  [ -n "$rate" ] && [ "$rate" -gt 0 ] && [ "$rate" -lt "$PACE_MAX_BPS" ]
+}
+
+pace_off() {   # remove S5's pacing (safe to repeat)
+  # shellcheck disable=SC1090
+  . "$STATE" 2>/dev/null
+  [ "${PACED:-}" = yes ] || return 0
+  {
+    echo "== pacing off"
+    sudo -n pfctl -a "$PACE_ANCHOR" -F all 2>&1
+    [ -n "${PF_TOKEN:-}" ] && sudo -n pfctl -X "$PF_TOKEN" 2>&1
+    sudo -n dnctl -q flush 2>&1
+  } >> "$EVID/pace.txt" 2>&1
+  remember PACED no
+  mark "ctl-pacing-off"
+}
+
+# --- S5's samples (sampler.py) -----------------------------------------------------
+sampled() {   # sampled COLUMN: that column of the newest sample, a number
+  local v; v="$(tail -1 "$EVID/s5-samples.tsv" 2>/dev/null | cut -f "$1")"
+  v="${v%%.*}"; v="${v//[^0-9]/}"; echo "${v:-0}"
+}
+
+wait_app_packets() {   # wait_app_packets N SECONDS: until N more app packets
+  local start; start="$(sampled 3)"
+  for _ in $(seq 1 "$2"); do
+    sleep 1
+    [ "$(sampled 3)" -gt $((start + $1)) ] && return 0
+  done
+  return 1
+}
+
+transfer_rising() {   # the model bytes rose at least twice in the last 6 s of samples
+  awk -F'\t' -v since="$(($(date +%s) - 6))" \
+    'NR > 1 && $1 + 0 >= since { if (seen && $2 + 0 > prev + 0) up++; prev = $2; seen = 1 }
+     END { exit !(up >= 2) }' "$EVID/s5-samples.tsv"
+}
+
+ctl_probe() {   # ctl_probe LABEL: the control's DNS lookup and TCP connection, now
+  mark "ctl-$1-start"
+  "$CAL/bfrcal-ctl" dns example.com > "$EVID/control-$1-dns.txt" 2>&1
+  echo "exit status $?" >> "$EVID/control-$1-dns.txt"
+  "$CAL/bfrcal-ctl" tcp example.com 80 3000 > "$EVID/control-$1-tcp.txt" 2>&1
+  echo "exit status $?" >> "$EVID/control-$1-tcp.txt"
+  mark "ctl-$1-end"
+}
 
 # --- the packaged app ----------------------------------------------------------
 profile() {   # profile NAME MODE: a disposable profile, setup marked complete
@@ -74,8 +193,9 @@ gui_start() {   # gui_start LABEL: the packaged app's window, in the background
 show() {   # print the synthetic evidence files into the job log (bounded)
   for f in "$EVID"/installer.txt "$EVID"/environment.txt "$EVID"/calibration-*.txt \
            "$EVID"/cached-models.txt "$EVID"/cli-*.txt "$EVID"/outage-*.txt \
-           "$EVID"/exports-listing.txt "$EVID"/screen-*.txt "$EVID"/s5-transfer.txt \
-           "$EVID"/selftest-map.txt; do
+           "$EVID"/exports-listing.txt "$EVID"/screen-*.txt "$EVID"/pace.txt "$EVID"/pace-*.txt \
+           "$EVID"/control-*.txt "$EVID"/selftest-map.txt "$EVID"/s5-critical.txt \
+           "$EVID"/capture-loss.txt; do
     [ -f "$f" ] || continue
     echo "::group::$(basename "$f")"
     tail -n 120 "$f" | cut -c1-300
@@ -89,6 +209,9 @@ show() {   # print the synthetic evidence files into the job log (bounded)
   done
   echo "::group::packets-of-interest (calibration windows and the app)"
   head -n 120 "$EVID/packets-of-interest.txt" | cut -c1-260
+  echo "::endgroup::"
+  echo "::group::the app's resolver log lines, classified (dns-classified.tsv)"
+  grep -F 'BabelFishR' "$EVID/dns-classified.tsv" 2>/dev/null | cut -c1-300 | head -n 80
   echo "::endgroup::"
 }
 
@@ -232,11 +355,6 @@ make_actionable() {   # LABEL PATTERN SCROLL_AT: scroll the sidebar until a clic
   return 1
 }
 
-app_bytes() {   # packets and bytes attributed to BabelFishR processes so far
-  grep -E "proc BabelFishR:[0-9]+" "$RAW/packets.txt" 2>/dev/null \
-    | awk '{ n++; if (match($0, /length [0-9]+/)) b += substr($0, RSTART + 7, RLENGTH - 7) } END { printf "%d packets, %d bytes\n", n, b }'
-}
-
 s5_install() {   # Online / Setup: Large v3, a real transfer under way (0: under way)
   local at sidebar lines popup item
   OPEN_AT="$(where s5-where-open '^Open recording')"
@@ -246,6 +364,15 @@ s5_install() {   # Online / Setup: Large v3, a real transfer under way (0: under
   at="$(make_actionable s5-install '^Install a (Whisper )?speech model' "${sidebar% *} 300")" || {
     mark "S5-setup-failed (install control never visibly actionable)"; return 1; }
   at="$(echo "$at" | tail -1)"
+  # Find the mode control now, after the sidebar has scrolled and before the
+  # download starts, so the switch later is one quick hit test and a click.
+  MODE_AT="$(where s5-where-mode '^Operating mode')"
+  if [ -n "$MODE_AT" ] && actionable s5-mode-hit-early "$MODE_AT" '^Operating mode'; then
+    say "mode control located before the download, at $MODE_AT"
+  else
+    say "mode control NOT located before the download (${MODE_AT:-not found})"
+    MODE_AT=""
+  fi
   shot s5-install-visible
   ui s5-install-click 20 cgclick "${at% *}" "${at#* }"
   sleep 1.5
@@ -274,63 +401,69 @@ s5_install() {   # Online / Setup: Large v3, a real transfer under way (0: under
   geom s5-confirmation-geom > /dev/null
   shot s5-confirmation
   ui_async s5-confirm press-in 'AXDialog|^Install ' '^Download$' AXPress
-  if ! wait_app_traffic "$GUI_PID" 60; then
+  if ! wait_app_packets 500 60; then
     ui_async s5-confirm-wide press '^Download$' 60 AXPress
-    wait_app_traffic "$GUI_PID" 90 || { mark "S5-download-NOT-started (no packets from the app)"; return 1; }
+    wait_app_packets 500 90 || { mark "S5-download-NOT-started (no packets from the app)"; return 1; }
   fi
   mark "S5-predownload-active (the app's own packets in the capture)"
-  for i in 1 2 3; do
-    echo "transfer sample $i: $(app_bytes); profile $(folder_kb "$BABELFISHR_HOME") KB; HF cache $(folder_kb "$HOME/.cache/huggingface") KB" \
-      >> "$EVID/s5-transfer.txt"
-    sleep 3
-  done
+  loss s5-download-active
+  # The background press may never return while the dialog was up.
   killall -9 osascript "System Events" 2>/dev/null
   return 0
 }
 
 s5_switch() {   # while the transfer runs: Offline Field Use from the mode menu
-  local at lines popup item
-  at="$(make_actionable s5-mode '^Operating mode' "$(where s5-where-mode '^Operating mode')")" || {
-    mark "S5-switch-NOT-made (mode control not visibly actionable)"; return 1; }
-  at="$(echo "$at" | tail -1)"
+  local at lines popup item mtime
+  # The model bytes on disk must still be rising just before the switch.
+  for _ in $(seq 1 30); do transfer_rising && break; sleep 1; done
+  if transfer_rising; then
+    mark "S5-transfer-rising (model bytes rose at least twice in the last 6 s)"
+  else
+    mark "S5-transfer-NOT-rising before the switch (model bytes flat for 6 s)"
+  fi
+  at="$MODE_AT"
+  if [ -z "$at" ] || ! actionable s5-mode-hit "$at" '^Operating mode'; then
+    at="$(make_actionable s5-mode '^Operating mode' "$(where s5-where-mode '^Operating mode')")" || {
+      mark "S5-switch-NOT-made (mode control not visibly actionable)"; return 1; }
+    at="$(echo "$at" | tail -1)"
+  fi
+  loss s5-before-switch
+  ctl_probe s5-before-switch
+  mark "S5-switch-menu-open (the mode menu requested at $at)"
   ui s5-mode-click 20 cgclick "${at% *}" "${at#* }"
   sleep 1.5
   lines="$(geom s5-mode-geom)"
   popup="$(popup_of "$lines" 3)"
   [ -n "$popup" ] || { mark "S5-switch-NOT-made (no mode menu: $lines)"; return 1; }
   say "mode menu: pop-up $popup"
-  # OFFLINE FIELD USE, the 1st of 3 rows.
+  # OFFLINE FIELD USE, the 1st of 3 rows; click only if the hit test, when it
+  # names a menu item, names that one.
   item="$(echo "$popup" | awk -F'|' '{ pad = 5; h = ($6 - 2 * pad) / 3; printf "%d %d", $3 + $5 / 2, $4 + pad + h * 0.5 }')"
   ui s5-mode-item-hit 20 hit "${item% *}" "${item#* }"
+  if grep -q '^AXMenuItem' "$EVID/ui-s5-mode-item-hit.txt" \
+      && ! grep -q 'OFFLINE FIELD USE' "$EVID/ui-s5-mode-item-hit.txt"; then
+    mark "S5-switch-NOT-made (row at $item is $(grep -m1 '^AXMenuItem' "$EVID/ui-s5-mode-item-hit.txt"))"
+    ui s5-mode-escape 10 escape
+    return 1
+  fi
   ui s5-mode-item 20 cgclick "${item% *}" "${item#* }"
   mark "S5-switch-offline-clicked (Offline Field Use requested)"
-  echo "at the request: $(app_bytes)" >> "$EVID/s5-transfer.txt"
-  for _ in $(seq 1 60); do
+  # The app saves the mode only once its transfers have settled (app.py
+  # ModeTransition, up to 30 s, else declined): the settings file's write time
+  # is when the mode took effect.
+  for _ in $(seq 1 225); do
     saved_mode | grep -q field-offline && break
-    sleep 1
+    sleep 0.2
   done
   if saved_mode | grep -q field-offline; then
-    mark "S5-offline-saved (took effect: saved)"
-    echo "when saved: $(app_bytes); settings mtime $(stat -f %m "$BABELFISHR_HOME/settings.toml")" >> "$EVID/s5-transfer.txt"
+    mtime="$(stat -f %Fm "$BABELFISHR_HOME/settings.toml")"
+    mark "S5-offline-saved (took effect: settings written at $mtime)"
+    loss s5-after-saved
+    ctl_probe s5-after-saved
     return 0
   fi
-  mark "S5-offline-NOT-saved within 60 s"
-  return 1
-}
-
-download_started() {   # press Download in the confirmation; the window's packets say
-  # Reading the confirmation's contents through accessibility hangs while it
-  # is open (revision 7), but pressing its button works (revision 2): press
-  # it in the background and judge by the window's own traffic.
-  ui_async s5-confirm press '^Download$' 60 AXPress
-  wait_app_traffic "$GUI_PID" 120
-}
-
-offline_requested() {   # the switch shows in the saved settings within 45 s
-  for _ in $(seq 1 45); do
-    saved_mode | grep -q field-offline && return 0
-    sleep 1
-  done
+  mark "S5-offline-NOT-saved within 45 s (declined, or still settling)"
+  ui s5-declined 60 dump
   return 1
 }
 
@@ -340,28 +473,6 @@ shot() {
 }
 
 folder_kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0}'; }
-
-# Packets attributed to any BabelFishR process (proc or eproc): during S5 the
-# window is the only one running, and a helper of it counts as the app.
-app_packets() { grep -cE "proc BabelFishR:[0-9]+" "$RAW/packets.txt" 2>/dev/null || true; }
-
-wait_app_traffic() {   # wait_app_traffic PID SECONDS: until 500 more app packets
-  local start; start=$(app_packets "$1")
-  for _ in $(seq 1 "$2"); do
-    sleep 1
-    [ "$(app_packets "$1")" -gt $((start + 500)) ] && return 0
-  done
-  return 1
-}
-
-wait_growth() {   # wait_growth FOLDER SECONDS: until 1 MB more is in FOLDER
-  local start; start=$(folder_kb "$1"); start=${start:-0}
-  for _ in $(seq 1 "$2"); do
-    sleep 1
-    [ "$(folder_kb "$1")" -gt $((start + 1024)) ] && return 0
-  done
-  return 1
-}
 
 saved_mode() { grep -m1 -E '^mode = ' "$BABELFISHR_HOME/settings.toml" 2>/dev/null; }
 
@@ -379,10 +490,18 @@ start() {
     echo "runner: ${RUNNER_NAME:-} ${ImageOS:-} ${ImageVersion:-}"
     echo "default route interface: $iface"; ifconfig "$iface" | grep -E 'inet |status'
     tcpdump --version 2>&1 | head -2
-    echo "observer: tcpdump -n -tt -l -i pktap,all -k; log stream (mDNSResponder); ps -axo every 1 s"
+    echo "observer: tcpdump -n -tt -l -i pktap,all -k -B 16384; log stream (mDNSResponder); ps -axo every 1 s"
+    # Run 12 lost 871,951 packets in the kernel: a larger capture buffer.
+    echo "bpf buffer limit: $(sudo -n sysctl -w debug.bpf_maxbufsize=16777216 2>&1)"
   } > "$EVID/environment.txt" 2>&1
-  sudo -n tcpdump -n -tt -l -i pktap,all -k > "$RAW/packets.txt" 2> "$RAW/tcpdump.err" &
+  # stderr is appended to (not truncated) so loss() can interleave its requests.
+  sudo -n tcpdump -n -tt -l -i pktap,all -k -B 16384 > "$RAW/packets.txt" 2>> "$RAW/tcpdump.err" &
   sleep 3
+  if ! pgrep -x tcpdump > /dev/null; then
+    echo "-B 16384 refused; trying without it" >> "$EVID/environment.txt"
+    sudo -n tcpdump -n -tt -l -i pktap,all -k > "$RAW/packets.txt" 2>> "$RAW/tcpdump.err" &
+    sleep 3
+  fi
   if ! pgrep -x tcpdump > /dev/null; then
     echo "pktap,all refused; trying pktap" >> "$EVID/environment.txt"
     sudo -n tcpdump -n -tt -l -i pktap -k > "$RAW/packets.txt" 2>> "$RAW/tcpdump.err" &
@@ -398,6 +517,7 @@ start() {
   remember PS_LOOP "$!"
   sleep 2
   mark "observers-started"
+  loss observers-started
 }
 
 calibrate() {
@@ -479,29 +599,44 @@ scenarios() {
     > "$EVID/selftest-map.txt" 2>&1
   mark "S7-end"
 
-  # S5: in the window, a model download in Online / Setup, then Offline Field
-  # Use chosen while it runs. The app is left running for the outage.
+  # S5: in the window, a model download in Online / Setup, paced so it is
+  # still running when Offline Field Use is chosen. The app is left running
+  # for the outage; the sampler keeps sampling until the observers stop.
   profile switching online-setup
   mark "S5-start window in Online / Setup"
+  pace_probe unpaced
+  if pace_on; then
+    say "pacing on: control fetch $(pace_rate unpaced) B/s unpaced; paced $(pace_rate paced-1) (method 1) $(pace_rate paced-2) (method 2) B/s"
+  else
+    say "PACING NOT EFFECTIVE: the control's fetch was not slowed (see pace.txt)"
+    mark "ctl-pacing-not-effective"
+  fi
+  python3 "$H/sampler.py" "$RAW/packets.txt" "$BABELFISHR_HOME/models" "$EVID/s5-samples.tsv" 0.5 \
+    > "$EVID/sampler-stderr.txt" 2>&1 &
+  remember SAMPLER "$!"
   gui_start s5
   sleep 20
   ui s5-before 60 dump
   ui s5-close-assistant 30 press '^Cancel$' 20 AXPress
   sleep 3
+  MODE_AT=""
   if s5_install && s5_switch; then
     echo "S5_DONE=yes" >> "$STATE"
   else
     echo "S5_DONE=no" >> "$STATE"
   fi
-  sleep 10
+  sleep 5
   geom s5-after-geom > /dev/null
   shot s5-after
   ui s5-mode-after 60 find '^Operating mode'
+  ui s5-after-dump 60 dump
   echo "models folder after: $(folder_kb "$BABELFISHR_HOME/models") KB" >> "$EVID/run-log.txt"
   sleep 45
   echo "models folder 45 s later: $(folder_kb "$BABELFISHR_HOME/models") KB" >> "$EVID/run-log.txt"
   saved_mode >> "$EVID/run-log.txt"
   mark "S5-end (window left running)"
+  loss s5-end
+  pace_off
 }
 
 control() {   # control LABEL: the control process tries DNS and a connection
@@ -521,7 +656,9 @@ control() {   # control LABEL: the control process tries DNS and a connection
 outage() {
   # shellcheck disable=SC1090
   . "$STATE"
+  pace_off
   export BABELFISHR_HOME="$GUI_PROFILE"
+  loss s6-start
   if [ "${S5_DONE:-no}" = yes ] && kill -0 "$GUI_PID" 2>/dev/null \
       && saved_mode | grep -q field-offline; then
     mark "S6-start network loss and return: the S5 app and profile, in Offline Field Use"
@@ -550,8 +687,10 @@ outage() {
   done
   ifconfig "$IFACE" | grep -E 'flags|inet ' > "$EVID/outage-interface-up.txt" 2>&1
   mark "S6-network-restored"
+  loss s6-network-restored
   sleep 75
   ui s6-after 60 dump
+  loss s6-end
   mark "S6-end"
   gui_stop
 }
@@ -559,13 +698,19 @@ outage() {
 stop() {
   # shellcheck disable=SC1090
   . "$STATE" 2>/dev/null
+  pace_off
   mark "observers-stopping"
+  loss observers-stopping
   sleep 2
   sudo -n pkill -INT -x tcpdump
   sudo -n pkill -f 'log stream --style syslog'
   [ -n "${PS_LOOP:-}" ] && kill "$PS_LOOP" 2>/dev/null
+  [ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null
   sleep 2
   cp "$RAW/tcpdump.err" "$EVID/tcpdump-stderr.txt" 2>/dev/null
+  # The resolver log as captured, every line (the analysis keeps and
+  # classifies only the lines naming the test's processes).
+  cp "$RAW/mdns.log" "$EVID/resolver-raw.log" 2>/dev/null
   # The app's own logs from the disposable profiles (synthetic data only).
   for log in "$PROFILES"/*/Logs/babelfishr.log; do
     [ -f "$log" ] && cp "$log" "$EVID/app-log-$(basename "$(dirname "$(dirname "$log")")").txt"

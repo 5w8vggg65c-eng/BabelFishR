@@ -1,0 +1,2 @@
+bfrcal-ctl[3146] dns example.com -> resolved
+exit status 0

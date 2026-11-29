@@ -1,0 +1,3 @@
+bfrcal-ctl[3503] spawned /Users/runner/work/_temp/bfrcal/bfrcal-child as 3504
+bfrcal-child[3504] tcp 192.0.2.1:9 -> not connected: Operation timed out
+exit status 1

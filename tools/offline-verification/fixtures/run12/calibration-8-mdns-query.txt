@@ -1,0 +1,2 @@
+bfrcal-ctl[3903] mdns-query 224.0.0.251:5353 -> No route to host
+exit status 1

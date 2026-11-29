@@ -1,0 +1,3 @@
+bfrcal-ctl[3810] spawned /Users/runner/work/_temp/bfrcal/bfrcal-child as 3811
+bfrcal-child[3811] dns example.org -> resolved
+exit status 0

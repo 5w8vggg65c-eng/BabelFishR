@@ -1,0 +1,7 @@
+bfrcal-ctl[4094] spawned /usr/bin/dns-sd as 4098
+Registering Service bfrcal-calibration._bfrcal._tcp.local port 9
+DATE: ---Sun 29 Nov 2026---
+10:45:00.832  ...STARTING...
+10:45:01.537  Got a reply for service bfrcal-calibration._bfrcal._tcp.local.: Name now registered and active
+bfrcal-ctl[4094] stopped 4098 after 6 s
+exit status 0

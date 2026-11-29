@@ -1,0 +1,3 @@
+bfrcal-ctl[3571] spawned /Users/runner/work/_temp/bfrcal/bfrcal-child as 3572
+bfrcal-child[3572] udp 192.0.2.1:9 -> sent
+exit status 0

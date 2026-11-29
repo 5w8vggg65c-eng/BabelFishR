@@ -1,0 +1,82 @@
+1795949071.747999	observers-started
+1795949071.802186	calibration-start (the runner's network is up)
+1795949071.821044	cal-1-start dns-resolves
+1795949074.982214	cal-1-end dns-resolves
+1795949075.004419	cal-2-start dns-nxdomain
+1795949078.182050	cal-2-end dns-nxdomain
+1795949078.218630	cal-3-start tcp-connects
+1795949081.437303	cal-3-end tcp-connects
+1795949081.578606	cal-4-start tcp-unanswered-by-child
+1795949087.866489	cal-4-end tcp-unanswered-by-child
+1795949087.886904	cal-5-start udp-by-child
+1795949091.140537	cal-5-end udp-by-child
+1795949091.158332	cal-6-start dns-by-child
+1795949094.437669	cal-6-end dns-by-child
+1795949094.458720	cal-7-start tcp6-direct-by-child
+1795949097.655956	cal-7-end tcp6-direct-by-child
+1795949097.723836	cal-8-start mdns-query
+1795949100.764591	cal-8-end mdns-query
+1795949100.785334	cal-9-start bonjour-register-by-child
+1795949112.571550	cal-9-end bonjour-register-by-child
+1795949112.609746	calibration-end
+1795949112.822306	cli-start profile-offline-missing
+1795949113.750414	cli-end profile-offline-missing rc=0
+1795949113.805673	S1-start offline startup and idle (window, model missing)
+1795949113.876023	gui-start s1 pid=4516
+1795949196.320647	S1-end
+1795949196.564574	gui-stop pid=4516
+1795949196.603536	S2-start processing, model missing (offline)
+1795949196.634252	cli-start fixture
+1795949198.044621	cli-end fixture rc=1
+1795949198.070534	cli-start replay-missing-model
+1795949203.022795	cli-end replay-missing-model rc=0
+1795949203.060197	cli-start tokenizer-missing
+1795949207.697366	cli-end tokenizer-missing rc=0
+1795949207.727375	S2-end
+1795949207.760928	cli-start profile-cached
+1795949208.139705	cli-end profile-cached rc=0
+1795949208.195104	S3-predownload-start (Online / Setup: the pinned tiny model)
+1795949208.218671	cli-start prepare-tiny
+1795949215.627107	cli-end prepare-tiny rc=1
+1795949215.656559	S3-predownload-end
+1795949215.713048	cli-start mode-offline
+1795949216.091481	cli-end mode-offline rc=0
+1795949216.114737	S3-offline-start processing with the cached model
+1795949216.140407	cli-start replay-cached-model
+1795949221.936242	cli-end replay-cached-model rc=0
+1795949221.963406	cli-start field-check
+1795949226.747729	cli-end field-check rc=1
+1795949226.777789	S4-start export (offline)
+1795949226.813078	cli-start export-bundle
+1795949227.302485	cli-end export-bundle rc=0
+1795949227.329476	cli-start export-markdown
+1795949227.689623	cli-end export-markdown rc=0
+1795949227.734477	S4-end
+1795949227.761865	S7-start packaged selftest, fresh work directory
+1795949227.786846	cli-start selftest-fresh
+1795949228.822481	cli-end selftest-fresh rc=1
+1795949229.193655	S7-end
+1795949229.219356	cli-start profile-switching
+1795949229.521514	cli-end profile-switching rc=0
+1795949229.560314	S5-start window in Online / Setup
+1795949229.612738	gui-start s5 pid=8067
+1795949338.174248	S5-install-chosen (Large v3, pointer)
+1795949343.125744	S5-predownload-active (the app's own packets in the capture)
+1795949461.805373	S5-switch-offline-clicked (Offline Field Use requested)
+1795949477.451956	S5-offline-saved (took effect: saved)
+1795949565.754217	S5-end (window left running)
+1795949595.863238	S6-start network loss and return: the S5 app and profile, in Offline Field Use
+1795949595.889489	S6-control-before-start
+1795949600.222326	S6-control-before-end
+1795949600.266153	S6-network-down en0
+1795949603.504233	S6-control-during-1-start
+1795949605.754845	S6-control-during-1-end
+1795949630.827589	S6-control-during-2-start
+1795949633.019304	S6-control-during-2-end
+1795949633.067602	S6-network-up en0
+1795949636.553340	S6-control-after-1-start
+1795949640.952201	S6-control-after-1-end
+1795949640.999931	S6-network-restored
+1795949732.656197	S6-end
+1795949734.386860	gui-stop pid=8067
+1795949739.842760	observers-stopping
