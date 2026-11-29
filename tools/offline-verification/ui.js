@@ -8,6 +8,7 @@
 //   osascript -l JavaScript ui.js PID cgclick X Y         (a CoreGraphics mouse click)
 //   osascript -l JavaScript ui.js PID escape
 //   osascript -l JavaScript ui.js PID windows             (window titles: quick)
+//   osascript -l JavaScript ui.js PID geom                ("title|subrole|x|y|w|h" each)
 //   osascript -l JavaScript ui.js PID dialog-has PATTERN  (search windows other than the main one)
 //   osascript -l JavaScript ui.js PID press-in WINDOW BUTTON [ACTIONS]  (search one window)
 // PATTERN is a case-insensitive regular expression matched against each
@@ -94,6 +95,13 @@ function run(argv) {
     }
     if (command === "windows") {      // "title | subrole" for each window
         return proc.windows().map(w => attr(w, "name") + " | " + attr(w, "subrole")).join("\n");
+    }
+    if (command === "geom") {
+        return proc.windows().map(w => {
+            let at = [0, 0], size = [0, 0];
+            try { at = w.position(); size = w.size(); } catch (e) {}
+            return [attr(w, "name"), attr(w, "subrole"), at[0], at[1], size[0], size[1]].join("|");
+        }).join("\n");
     }
     if (command === "dialog-has") {
         const re = new RegExp(argv[2], "i"), out = [];

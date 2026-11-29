@@ -161,6 +161,33 @@ choose_from_menu() {   # LABEL "X Y" PATTERN POSITION CHECK MARK
   return 1
 }
 
+geom() {   # geom LABEL: BabelFishR's windows, "title|subrole|x|y|w|h"
+  ui "$1" 20 geom > /dev/null
+  grep '|' "$EVID/ui-$1.txt"
+}
+
+choose_by_pointer() {   # LABEL "X Y" ITEMS INDEX MARK
+  # Click the menu button (a real mouse event), find the pop-up's window and
+  # click its INDEX-th of ITEMS equal rows. If a dialog is already up (an
+  # entry was triggered as the menu opened), the choice is made.
+  local label="$1" x="${2% *}" y="${2#* }" items="$3" index="$4" marked="$5" lines popup at
+  ui "$label-click" 20 cgclick "$x" "$y"
+  sleep 1.5
+  lines="$(geom "$label-geom")"
+  popup="$(echo "$lines" | awk -F'|' '$2 != "AXStandardWindow" && $2 != "AXDialog" && $2 != "AXSystemDialog"' | head -1)"
+  if [ -z "$popup" ]; then
+    echo "$lines" | grep -qE '\|AX(System)?Dialog\|' && { mark "$marked (a dialog opened with the menu)"; return 0; }
+    say "menu $label: no pop-up window ($lines)"
+    return 1
+  fi
+  at="$(echo "$popup" | awk -F'|' -v n="$items" -v i="$index" \
+        '{ pad = 5; h = ($6 - 2 * pad) / n; printf "%d %d", $3 + $5 / 2, $4 + pad + h * (i - 0.5) }')"
+  say "menu $label: pop-up $popup; entry $index of $items at $at"
+  ui "$label-item" 20 cgclick "${at% *}" "${at#* }"
+  mark "$marked via pointer at $at"
+  return 0
+}
+
 download_started() {   # press Download in the confirmation; the window's packets say
   # Reading the confirmation's contents through accessibility hangs while it
   # is open (revision 7), but pressing its button works (revision 2): press
@@ -328,16 +355,30 @@ scenarios() {
   # Large v3 (3.1 GB, so the download is still running at the switch) is the
   # fifth entry (none installed: tiny, base, small, medium, large-v3,
   # large-v3-turbo).
-  if choose_from_menu s5-install "$INSTALL_AT" '^Install a (Whisper )?speech model' 5 \
-      download_started "S5-install-chosen"; then
+  STARTED=no
+  for attempt in 1 2; do
+    choose_by_pointer "s5-install-$attempt" "$INSTALL_AT" 6 5 "S5-install-chosen" || continue
+    sleep 2
+    geom "s5-dialog-$attempt" > /dev/null
+    # Download in the confirmation: that window first, then the whole app.
+    ui_async "s5-confirm-$attempt" press-in 'AXDialog|^Install ' '^Download$' AXPress
+    if wait_app_traffic "$GUI_PID" 60; then STARTED=yes; break; fi
+    ui_async "s5-confirm-wide-$attempt" press '^Download$' 60 AXPress
+    if wait_app_traffic "$GUI_PID" 90; then STARTED=yes; break; fi
+    killall -9 osascript "System Events" 2>/dev/null
+    ui "s5-install-$attempt-escape" 10 escape
+  done
+  if [ "$STARTED" = yes ]; then
     mark "S5-predownload-active (the window's own packets in the capture)"
     killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting
     sleep 5
     mark "S5-switch-offline-chosen"
     # OFFLINE FIELD USE is the first entry of the mode menu, chosen while the
     # download runs; each attempt is marked "S5-switch-offline-clicked".
-    choose_from_menu s5-mode "$MODE_AT" '^Operating mode' 1 offline_requested \
-      "S5-switch-offline-clicked"
+    for attempt in 1 2; do
+      choose_by_pointer "s5-mode-$attempt" "$MODE_AT" 3 1 "S5-switch-offline-clicked" \
+        && offline_requested && break
+    done
     if saved_mode | grep -q field-offline; then
       mark "S5-offline-saved"
     else
