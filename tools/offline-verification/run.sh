@@ -124,42 +124,48 @@ where() {   # where LABEL PATTERN: "X Y", the centre of the element, or nothing
   grep -E '^[0-9]+ [0-9]+$' "$EVID/ui-$1.txt" | tail -1
 }
 
+window_count() {   # window_count LABEL: how many windows BabelFishR has now
+  ui "$1" 20 windows > /dev/null
+  grep -c ' | ' "$EVID/ui-$1.txt" || true
+}
+
 choose_from_menu() {   # LABEL "X Y" PATTERN POSITION CHECK MARK
   # Open a Qt pop-up menu and choose its POSITION-th entry with the keyboard
   # (the pop-up's entries are not exposed to accessibility). Opening is tried
-  # by an AppleScript click at the button's centre, a CoreGraphics click, and
-  # accessibility's AXShowMenu, in turn, until the shell function CHECK says
-  # the choice took effect; Escape closes anything left open in between.
+  # by a real mouse click (a CoreGraphics event posted from osascript), then
+  # accessibility's AXShowMenu. Keys are sent only once a pop-up window has
+  # appeared; the shell function CHECK then says whether the choice took
+  # effect. Escape closes whatever is left open before the next try.
   local label="$1" x="${2% *}" y="${2#* }" pattern="$3" position="$4" check="$5"
-  local marked="$6" method
-  for method in applescript cgevent axshowmenu; do
+  local marked="$6" method before after
+  for method in cgevent axshowmenu cgevent-again; do
+    before="$(window_count "$label-$method-windows-before")"
     case "$method" in
-      applescript)
-        osascript -e "tell application \"System Events\" to click at {$x, $y}" \
-          > "$EVID/ui-$label-$method.txt" 2>&1
-        echo "exit status $?" >> "$EVID/ui-$label-$method.txt" ;;
-      cgevent) ui "$label-$method" 20 cgclick "$x" "$y" ;;
+      cgevent*) ui "$label-$method" 20 cgclick "$x" "$y" ;;
       axshowmenu) ui_async "$label-$method" press "$pattern" 20 AXShowMenu,AXPress ;;
     esac
     sleep 2
-    ui "$label-$method-keys" 20 keys "$position"
-    mark "$marked via $method"
-    if "$check"; then
-      say "menu $label: the choice took effect after opening it by $method"
-      return 0
+    after="$(window_count "$label-$method-windows-after")"
+    say "menu $label by $method: windows $before -> $after"
+    if [ "${after:-0}" -gt "${before:-0}" ]; then
+      ui "$label-$method-keys" 20 keys "$position"
+      mark "$marked via $method"
+      if "$check"; then
+        say "menu $label: the choice took effect after opening it by $method"
+        return 0
+      fi
+      ui "$label-$method-escape" 10 escape
     fi
-    ui "$label-$method-escape" 10 escape
     sleep 1
   done
   return 1
 }
 
-download_dialog_shown() {   # the confirmation window, by its title (quick)
+download_dialog_shown() {   # the confirmation, by its own words, in a dialog window
   for _ in 1 2 3 4 5; do
     sleep 1
-    ui s5-dialog-check 20 windows > /dev/null
-    # macOS shows no title on a message box: its dialog subrole is enough.
-    grep -qE '^Install Large v3 |AXDialog' "$EVID/ui-s5-dialog-check.txt" && return 0
+    ui s5-dialog-check 30 dialog-has 'Download the Whisper model' > /dev/null
+    grep -q 'Download the Whisper model' "$EVID/ui-s5-dialog-check.txt" && return 0
   done
   return 1
 }
@@ -324,7 +330,7 @@ scenarios() {
   choose_from_menu s5-install "$INSTALL_AT" '^Install a (Whisper )?speech model' 5 \
     download_dialog_shown "S5-install-chosen"
   # The confirmation's press may not return until the download is under way.
-  ui_async s5-confirm press-in '^Install Large v3 |AXDialog' '^Download$' AXPress
+  ui_async s5-confirm press-in '^Install Large v3 |AXDialog|AXSystemDialog' '^Download$' AXPress
   if wait_app_traffic "$GUI_PID" 120; then
     mark "S5-predownload-active (the window's own packets in the capture)"
     killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting

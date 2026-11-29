@@ -8,6 +8,7 @@
 //   osascript -l JavaScript ui.js PID cgclick X Y         (a CoreGraphics mouse click)
 //   osascript -l JavaScript ui.js PID escape
 //   osascript -l JavaScript ui.js PID windows             (window titles: quick)
+//   osascript -l JavaScript ui.js PID dialog-has PATTERN  (search windows other than the main one)
 //   osascript -l JavaScript ui.js PID press-in WINDOW BUTTON [ACTIONS]  (search one window)
 // PATTERN is a case-insensitive regular expression matched against each
 // element's name, title, description and value. Every line printed is
@@ -84,7 +85,7 @@ function run(argv) {
     if (command === "cgclick") {
         ObjC.import("CoreGraphics");
         const point = {x: parseFloat(argv[2]), y: parseFloat(argv[3])};
-        for (const kind of [$.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
+        for (const kind of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
             const event = $.CGEventCreateMouseEvent($(), kind, point, $.kCGMouseButtonLeft);
             $.CGEventPost($.kCGHIDEventTap, event);
             delay(0.08);
@@ -93,6 +94,17 @@ function run(argv) {
     }
     if (command === "windows") {      // "title | subrole" for each window
         return proc.windows().map(w => attr(w, "name") + " | " + attr(w, "subrole")).join("\n");
+    }
+    if (command === "dialog-has") {
+        const re = new RegExp(argv[2], "i"), out = [];
+        proc.windows().forEach(w => {
+            if (attr(w, "subrole") === "AXStandardWindow") return;   // the main window
+            w.entireContents().forEach(el => {
+                if (["name", "title", "description", "value"].some(k => re.test(attr(el, k))))
+                    out.push(attr(w, "name") + " | " + attr(w, "subrole") + " :: " + describe(el));
+            });
+        });
+        return out.join("\n");
     }
     if (command === "press-in") {
         const wre = new RegExp(argv[2], "i"), bre = new RegExp(argv[3], "i");
