@@ -130,14 +130,14 @@ def test_clip_staging_is_owner_only_even_from_a_world_readable_recording(
     private.write_bytes(b"older")
     os.chmod(private, 0o600)
     seen = []
-    real_copyfile = export.shutil.copyfile
+    real_copy = export._copy_recording
 
-    def copyfile(src, dst, *a, **k):
-        result = real_copyfile(src, dst, *a, **k)
+    def copy(src, dst, *a, **k):
+        result = real_copy(src, dst, *a, **k)
         seen.append(mode(dst))
         return result
 
-    monkeypatch.setattr(export.shutil, "copyfile", copyfile)
+    monkeypatch.setattr(export, "_copy_recording", copy)
     export.export_transmission_audio(tx, str(private),
                                      confirmed=export.confirmed_file(private))
     assert seen == [0o600]
@@ -371,7 +371,7 @@ def test_missing_timestamps_are_uncertain():
 @pytest.mark.parametrize("kind", ["text", "clip"])
 @pytest.mark.parametrize("existing", [None, 0o664])
 def test_nothing_is_reachable_by_others_during_the_final_cancel_check(
-        store, tmp_path, kind, existing):
+        store, tmp_path, monkeypatch, kind, existing):
     """In a shared folder (0777), under umask 022: when the last cancel
     check runs, the data has its final mode but sits in a 0700 folder only
     its owner can enter; the target is untouched. Cancelling there leaves
@@ -387,13 +387,20 @@ def test_nothing_is_reachable_by_others_during_the_final_cancel_check(
         os.chmod(chosen, existing)
         confirmed = export.confirmed_file(chosen)
     seen = {}
-    calls = []
+    publishing = []
+    real_publish = export._publish_staged
+
+    def publish(*args, **kwargs):
+        publishing.append(1)
+        return real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(export, "_publish_staged", publish)
 
     def at_the_last_check():
-        calls.append(1)
-        if kind == "clip" and len(calls) == 1:
-            # The clip's first check runs right after the copy (data still
-            # 0600); the last one is just before publication.
+        if not publishing:
+            # Earlier checks (a clip is checked before each piece it copies
+            # and after the copy, the data still 0600) carry on; the last
+            # one is the single check inside _publish_staged.
             return False
         entries = [p for p in out.iterdir() if p.name != chosen.name]
         assert len(entries) == 1 and entries[0].name.startswith(".babelfishr-export-")
@@ -451,7 +458,7 @@ def test_a_failure_while_writing_removes_the_staging_folder(store, tmp_path,
         raise OSError(_errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(export.os, "fsync", full)
-    monkeypatch.setattr(export.shutil, "copyfile", full)
+    monkeypatch.setattr(export, "_copy_recording", full)
     with pytest.raises(OSError):
         _save(kind, tx, _target(kind, out), None)
     assert list(out.iterdir()) == []

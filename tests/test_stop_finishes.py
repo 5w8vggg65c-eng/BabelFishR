@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 
@@ -321,15 +322,31 @@ def test_record_only_mode_still_saves_without_transcribing(config, store):
 
 
 def test_each_message_logs_its_timing_but_no_words(config, store, caplog):
-    caplog.set_level(logging.INFO, logger="babelfishr.pipeline")
-    app, source, session = _start(config, store)
+    """One timing line for the message, and no record carrying its words.
+
+    The worker saves the finished row inside _process, logs the timing line
+    after it returns, and only then releases the message. So the log is read
+    once the pipeline's own accounting says the worker has released it
+    (wait_for_processing), not when the row first reads Complete - on the
+    Mac runner that left the line still to come (Preview 16)."""
+    words = ("zephyr", "quokka", "marmalade")       # in no log message
+    caplog.set_level(logging.INFO)                  # every logger, not only the pipeline's
+    asr = MockTranscriptionEngine(phrases=[("en", " ".join(words))])
+    app, source, session = _start(config, store, asr=asr)
     try:
         _push(source, [{"gap": 0.5}, VOICE, QUIET])
         assert _wait(lambda: _all_complete(store, session.id, 1))
+        assert app.wait_for_processing(timeout=15), "the worker never released the message"
         (tx,) = _rows(store, session.id)
-        lines = [r.getMessage() for r in caplog.records if "waited" in r.getMessage()]
-        assert any(tx.id in line and "queue" in line for line in lines)
-        assert not any(tx.transcript in r.getMessage() for r in caplog.records)
+        assert tx.transcript == " ".join(words) and tx.translation
+        timing = [r.getMessage() for r in caplog.records if tx.id in r.getMessage()
+                  and "waited" in r.getMessage()]
+        assert len(timing) == 1, f"expected one timing line for {tx.id}: {timing}"
+        assert re.fullmatch(rf"message {tx.id}: waited \d+\.\d\d s in the queue, "
+                            rf"processed in \d+\.\d\d s", timing[0]), timing[0]
+        leaked = [f"{r.name}: {r.getMessage()}" for r in caplog.records
+                  if any(word in r.getMessage().lower() for word in words)]
+        assert not leaked, f"message words in the log: {leaked}"
     finally:
         app.stop_session()
         app.close()

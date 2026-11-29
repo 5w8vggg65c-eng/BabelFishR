@@ -135,9 +135,10 @@ def sha256(path) -> str:
 
 
 class ThrottledCopy:
-    """shutil.copy2 for the export: real chunked reads and writes with a
-    pause between chunks until released. Records the staging folder's mode
-    while a copy is under way."""
+    """The export's recording copy (export._copy_recording): real chunked
+    reads and writes, the cancel check before each, and a pause between
+    chunks until released. Records the staging folder's mode while a copy
+    is under way."""
 
     def __init__(self):
         self.release = threading.Event()
@@ -145,11 +146,12 @@ class ThrottledCopy:
         self.staging_modes = set()
         self.copied = 0
 
-    def __call__(self, source, target, **_kwargs):
+    def __call__(self, source, target, check, keep_mode=True):
         target = pathlib.Path(target)
         staging = target.parents[2]          # <staging>/bundle/audio/<name>
         with open(source, "rb") as src, open(target, "wb") as dst:
             while True:
+                check()
                 chunk = src.read(CHUNK)
                 if not chunk:
                     break
@@ -158,8 +160,8 @@ class ThrottledCopy:
                 self.staging_modes.add(staging.stat().st_mode & 0o777)
                 self.started.set()
                 self.release.wait(PAUSE)
-        shutil.copystat(source, target)
-        return str(target)
+        if keep_mode:
+            shutil.copystat(source, target)
 
 
 def earlier_session(config, store):
@@ -327,7 +329,7 @@ def test_live_rate_capture_with_and_without_a_throttled_export(
     results["runs"]["alone"] = live_run(monkeypatch, config, store)
 
     copy = ThrottledCopy()
-    monkeypatch.setattr(export_module.shutil, "copy2", copy)
+    monkeypatch.setattr(export_module, "_copy_recording", copy)
     destination = tmp_path / "exports" / "earlier bundle"
     outcome = {}
 

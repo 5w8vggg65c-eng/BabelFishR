@@ -684,6 +684,47 @@ def _staging_dir(parent: pathlib.Path) -> pathlib.Path:
                                          suffix=".partial", dir=parent))
 
 
+#: Recordings are copied, and zipped, at most this many bytes at a time with
+#: a cancel check before each piece: Cancel waits for one piece, never for
+#: the rest of a long recording.
+COPY_CHUNK = 1024 * 1024
+
+
+def _copy_recording(source, target, check: Callable[[], None],
+                    keep_mode: bool = True) -> None:
+    """Copy *source* to *target* in COPY_CHUNK pieces, calling *check* (which
+    raises ExportCancelled) before each. The times follow; with *keep_mode*
+    the mode and flags too (as shutil.copy2), otherwise *target* keeps its
+    own mode (as shutil.copyfile), e.g. an owner-only partial clip."""
+    with open(source, "rb") as reader, open(target, "wb") as writer:
+        while True:
+            check()
+            piece = reader.read(COPY_CHUNK)
+            if not piece:
+                break
+            writer.write(piece)
+    if keep_mode:
+        shutil.copystat(source, target)
+    else:
+        times = os.stat(source)
+        os.utime(target, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+def _zip_member(archive: zipfile.ZipFile, item: pathlib.Path, name: str,
+                check: Callable[[], None]) -> None:
+    """Add *item* as *name*, as ZipFile.write would (its time and mode, the
+    archive's compression), in COPY_CHUNK pieces with *check* before each."""
+    info = zipfile.ZipInfo.from_file(item, name)
+    info.compress_type = archive.compression
+    with open(item, "rb") as reader, archive.open(info, "w") as writer:
+        while True:
+            check()
+            piece = reader.read(COPY_CHUNK)
+            if not piece:
+                break
+            writer.write(piece)
+
+
 def to_json(transmissions: Sequence[Transmission],
             session: Optional[Session] = None, indent: int = 2) -> str:
     payload: Dict[str, object] = {
@@ -970,7 +1011,7 @@ def export_session(store: Store, session_id: str, destination: str,
         for tx_id, source, relative in plan:
             check()
             target = root / relative
-            shutil.copy2(source, target)
+            _copy_recording(source, target, check)
             written.append(target)
             copied[tx_id] = relative
         check()
@@ -1004,7 +1045,7 @@ def export_session(store: Store, session_id: str, destination: str,
             with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED) as zf:
                 for item in sorted(written):
                     check()
-                    zf.write(item, item.relative_to(root).as_posix())
+                    _zip_member(zf, item, item.relative_to(root).as_posix(), check)
         else:
             staged = root
         check()
@@ -1073,19 +1114,21 @@ def export_transmission_audio(tx: Transmission, destination: str,
     if confirmed is None and overwrite:
         confirmed = _observed_now(target)
     # Written inside a private 0700 staging folder, the file itself 0600
-    # (mkstemp): copyfile, not copy2, which would give it the recording's
-    # mode. The final mode is applied at publication.
+    # (mkstemp), keeping that mode (not the recording's) while it is copied
+    # in pieces with a cancel check before each. The final mode is applied
+    # at publication.
+    def check() -> None:
+        if cancelled is not None and cancelled():
+            raise ExportCancelled("export cancelled")
+
     staging = _private_staging(target.parent)
     try:
         handle, temp_name = tempfile.mkstemp(prefix="clip-", suffix=".partial",
                                              dir=staging)
         os.close(handle)
         temp = pathlib.Path(temp_name)
-        shutil.copyfile(source, temp)
-        times = os.stat(source)
-        os.utime(temp, ns=(times.st_atime_ns, times.st_mtime_ns))
-        if cancelled is not None and cancelled():
-            raise ExportCancelled("export cancelled")
+        _copy_recording(source, temp, check, keep_mode=False)
+        check()
         return str(_publish_staged(temp, target, confirmed, cancelled))
     finally:
         shutil.rmtree(staging, ignore_errors=True)

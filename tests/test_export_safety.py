@@ -20,7 +20,6 @@ import io
 import json
 import os
 import pathlib
-import shutil
 import zipfile
 
 import pytest
@@ -159,7 +158,7 @@ def test_cli_export_failure_reports_and_leaves_nothing(config, store, tmp_path,
     def full(*a, **k):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(export.shutil, "copy2", full)
+    monkeypatch.setattr(export, "_copy_recording", full)
     assert run_cli(config, tmp_path, "--session", "run1", "--output",
                    str(out / "bundle")) == 1
     assert "nothing was written" in capsys.readouterr().err
@@ -241,7 +240,7 @@ def test_a_copy_failure_part_way_leaves_nothing_and_a_retry_works(
                                                   archive=archive))
     before = snapshot(out)
 
-    real_copy = shutil.copy2
+    real_copy = export._copy_recording
     calls = []
 
     def flaky(src, dst, *a, **k):
@@ -250,13 +249,13 @@ def test_a_copy_failure_part_way_leaves_nothing_and_a_retry_works(
             raise OSError(errno.ENOSPC, "No space left on device")
         return real_copy(src, dst, *a, **k)
 
-    monkeypatch.setattr(export.shutil, "copy2", flaky)
+    monkeypatch.setattr(export, "_copy_recording", flaky)
     with pytest.raises(OSError):
         export.export_session(store, "run1", str(dest), archive=archive)
     assert snapshot(out) == before, "a failed export changed something"
     assert staging_left(out) == []
 
-    monkeypatch.setattr(export.shutil, "copy2", real_copy)
+    monkeypatch.setattr(export, "_copy_recording", real_copy)
     result = pathlib.Path(export.export_session(store, "run1", str(dest),
                                                 archive=archive))
     assert result.name == ("bundle.zip" if archive else "bundle (2)")
@@ -321,7 +320,7 @@ def test_clip_export_never_silently_replaces_a_file(store, tmp_path, monkeypatch
     def full(*a, **k):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(export.shutil, "copyfile", full)
+    monkeypatch.setattr(export, "_copy_recording", full)
     with pytest.raises(OSError):
         export.export_transmission_audio(tx, str(named), overwrite=True)
     assert named.read_bytes() == b"older", "a failed copy damaged the file"
@@ -431,7 +430,7 @@ def test_window_export_failure_warns_and_leaves_nothing(window, store, tmp_path,
     def full(*a, **k):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(export.shutil, "copy2", full)
+    monkeypatch.setattr(export, "_copy_recording", full)
     window._export_session()
     finish_export(window)
     assert warned and "could not be exported" in warned[0]

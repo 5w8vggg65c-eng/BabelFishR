@@ -155,8 +155,8 @@ def test_a_slow_bundle_export_leaves_stop_capture_loss_and_the_loop_working(
     out.mkdir()
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
                         staticmethod(lambda *a, **k: str(out)))
-    gate = Gate(export.shutil.copy2)
-    monkeypatch.setattr(export.shutil, "copy2", gate)
+    gate = Gate(export._copy_recording)
+    monkeypatch.setattr(export, "_copy_recording", gate)
     shown = []
     real_show = window.status.showMessage
     monkeypatch.setattr(window.status, "showMessage", lambda text, *a: (
@@ -311,8 +311,8 @@ def test_cancel_writes_nothing_and_a_retry_works(window, store, qt_app, tmp_path
     if kind == "bundle":
         monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
                             staticmethod(lambda *a, **k: str(out)))
-        gate = Gate(export.shutil.copy2)
-        monkeypatch.setattr(export.shutil, "copy2", gate)
+        gate = Gate(export._copy_recording)
+        monkeypatch.setattr(export, "_copy_recording", gate)
         start = window._export_session
     else:
         chosen.write_text("older export")
@@ -361,8 +361,8 @@ def test_a_second_export_is_refused_while_one_runs(window, store, qt_app, tmp_pa
                         staticmethod(lambda *a, **k: asked.append(a) or str(out)))
     monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName",
                         staticmethod(lambda *a, **k: asked.append(a) or ("", "")))
-    gate = Gate(export.shutil.copy2)
-    monkeypatch.setattr(export.shutil, "copy2", gate)
+    gate = Gate(export._copy_recording)
+    monkeypatch.setattr(export, "_copy_recording", gate)
 
     window._export_session()
     assert gate.entered.wait(10.0)
@@ -393,8 +393,8 @@ def test_the_clip_copy_runs_off_the_gui_thread(window, store, qt_app, tmp_path,
     chosen = tmp_path / "clip.wav"
     monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName",
                         staticmethod(lambda *a, **k: (str(chosen), "")))
-    gate = Gate(export.shutil.copyfile)
-    monkeypatch.setattr(export.shutil, "copyfile", gate)
+    gate = Gate(export._copy_recording)
+    monkeypatch.setattr(export, "_copy_recording", gate)
     shown = []
     monkeypatch.setattr(window.status, "showMessage", lambda text, *a: shown.append(
         (text, _on_gui_thread(qt_app))))
@@ -419,8 +419,8 @@ def test_closing_during_an_export_cancels_it_and_closes_cleanly(
     out.mkdir()
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
                         staticmethod(lambda *a, **k: str(out)))
-    gate = Gate(export.shutil.copy2)
-    monkeypatch.setattr(export.shutil, "copy2", gate)
+    gate = Gate(export._copy_recording)
+    monkeypatch.setattr(export, "_copy_recording", gate)
     window._export_session()
     assert gate.entered.wait(10.0)
     window.close()                      # the export is cancelled; close waits
@@ -443,8 +443,8 @@ def test_a_close_that_stops_waiting_leaves_the_export_to_end_alone(
     out.mkdir()
     monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
                         staticmethod(lambda *a, **k: str(out)))
-    gate = Gate(export.shutil.copy2)
-    monkeypatch.setattr(export.shutil, "copy2", gate)
+    gate = Gate(export._copy_recording)
+    monkeypatch.setattr(export, "_copy_recording", gate)
     monkeypatch.setattr(type(window), "EXPORT_CLOSE_WAIT_S", 0.2)
     window._export_session()
     assert gate.entered.wait(10.0)
@@ -527,7 +527,7 @@ def test_a_clip_failure_warns_on_the_gui_thread_and_keeps_the_old_file(
         threads.append(threading.current_thread())
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(export.shutil, "copyfile", full)
+    monkeypatch.setattr(export, "_copy_recording", full)
     window._on_export_clip(tx.id)
     finish_export(window)
     assert threads and threads[0] is not threading.main_thread()
@@ -541,8 +541,8 @@ def test_a_clip_failure_warns_on_the_gui_thread_and_keeps_the_old_file(
 def test_a_cancelled_clip_writes_nothing_and_a_retry_works(
         window, store, qt_app, tmp_path, monkeypatch):
     _, tx, chosen = _stopped_clip(window, store, qt_app, tmp_path, monkeypatch)
-    gate = Gate(export.shutil.copyfile)
-    monkeypatch.setattr(export.shutil, "copyfile", gate)
+    gate = Gate(export._copy_recording)
+    monkeypatch.setattr(export, "_copy_recording", gate)
     window._on_export_clip(tx.id)
     assert gate.entered.wait(10.0)          # held mid-copy
     window._export_cancel_button.click()
@@ -571,13 +571,12 @@ def test_any_export_blocks_every_other_kind_while_it_runs(
                         staticmethod(lambda *a, **k: asked.append(a) or str(out)))
     monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", staticmethod(
         lambda *a, **k: asked.append(a) or (str(chosen), "")))
-    copier = "copyfile" if first == "clip" else "copy2"   # clip vs bundle audio
-    gate = Gate(export.portable_text if first == "text"
-                else getattr(export.shutil, copier))
+    # Clip and bundle audio are both copied by export._copy_recording.
+    gate = Gate(export.portable_text if first == "text" else export._copy_recording)
     if first == "text":
         monkeypatch.setattr(export, "portable_text", gate)
     else:
-        monkeypatch.setattr(export.shutil, copier, gate)
+        monkeypatch.setattr(export, "_copy_recording", gate)
     starts = {"clip": lambda: window._on_export_clip(tx.id),
               "bundle": window._export_session,
               "text": lambda: window._export_text("md")}
@@ -727,8 +726,8 @@ def test_consent_does_not_carry_over_to_a_file_swapped_in_later(
     _dialog(monkeypatch, chosen, [])
     _real_question(monkeypatch, QtWidgets.QMessageBox.Yes)
     if kind == "clip":
-        gate = Gate(export.shutil.copyfile)
-        monkeypatch.setattr(export.shutil, "copyfile", gate)
+        gate = Gate(export._copy_recording)
+        monkeypatch.setattr(export, "_copy_recording", gate)
         window._on_export_clip(tx.id)
     else:
         gate = Gate(export.portable_text)
