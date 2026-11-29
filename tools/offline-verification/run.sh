@@ -69,7 +69,7 @@ gui_start() {   # gui_start LABEL: the packaged app's window, in the background
   mark "gui-start $1 pid=$GUI_PID"
 }
 
-gui_show() {   # print the synthetic evidence files into the job log (bounded)
+show() {   # print the synthetic evidence files into the job log (bounded)
   for f in "$EVID"/installer.txt "$EVID"/environment.txt "$EVID"/calibration-*.txt \
            "$EVID"/cached-models.txt "$EVID"/cli-*.txt "$EVID"/outage-*.txt \
            "$EVID"/exports-listing.txt "$EVID"/screen-*.txt; do
@@ -89,7 +89,7 @@ gui_show() {   # print the synthetic evidence files into the job log (bounded)
   echo "::endgroup::"
 }
 
-stop() {
+gui_stop() {
   [ -n "${GUI_PID:-}" ] || return 0
   kill -TERM "$GUI_PID" 2>/dev/null
   for _ in $(seq 1 20); do kill -0 "$GUI_PID" 2>/dev/null || break; sleep 1; done
@@ -135,6 +135,17 @@ shot() {
 }
 
 folder_kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0}'; }
+
+app_packets() { grep -cE "proc BabelFishR:$1[^0-9]" "$RAW/packets.txt" 2>/dev/null || true; }
+
+wait_app_traffic() {   # wait_app_traffic PID SECONDS: until 500 more packets of PID
+  local start; start=$(app_packets "$1")
+  for _ in $(seq 1 "$2"); do
+    sleep 1
+    [ "$(app_packets "$1")" -gt $((start + 500)) ] && return 0
+  done
+  return 1
+}
 
 wait_growth() {   # wait_growth FOLDER SECONDS: until 1 MB more is in FOLDER
   local start; start=$(folder_kb "$1"); start=${start:-0}
@@ -258,14 +269,18 @@ scenarios() {
   # accessibility when the pop-up exposes it, otherwise chosen with the
   # keyboard (Down x6, Return) as an operator could.
   choose_from_menu s5-install 'Install a (Whisper )?speech model' '^Install Large v3 turbo' 6
-  ui s5-confirm 40 press '^Download$' 20 AXPress
-  if wait_growth "$BABELFISHR_HOME/models" 90; then
-    mark "S5-predownload-active (bytes arriving)"
+  # The confirmation's press may not return until the download is under way.
+  ui_async s5-confirm press '^Download$' 20 AXPress
+  if wait_app_traffic "$GUI_PID" 120; then
+    mark "S5-predownload-active (the window's own packets in the capture)"
+    killall -9 osascript "System Events" 2>/dev/null   # drop any press still waiting
     sleep 5
-    ui s5-downloading 60 dump
     mark "S5-switch-offline-chosen"
-    # OFFLINE FIELD USE is the first entry of the mode menu.
-    choose_from_menu s5-mode '^Operating mode' '^OFFLINE FIELD USE$' 1
+    # OFFLINE FIELD USE is the first entry of the mode menu: open it and
+    # choose with the keyboard at once, while the download runs.
+    ui_async s5-mode-button press '^Operating mode' 20 AXShowMenu,AXPress
+    sleep 2
+    ui s5-mode-keys 20 keys 1
     mark "S5-switch-offline-clicked"
     for _ in $(seq 1 90); do
       saved_mode | grep -q field-offline && break
@@ -277,7 +292,7 @@ scenarios() {
       mark "S5-offline-NOT-saved"
     fi
   else
-    mark "S5-download-NOT-started"
+    mark "S5-download-NOT-started (no packets from the window)"
   fi
   sleep 10
   ui s5-after 60 dump
