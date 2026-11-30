@@ -195,7 +195,8 @@ show() {   # print the synthetic evidence files into the job log (bounded)
            "$EVID"/cached-models.txt "$EVID"/cli-*.txt "$EVID"/outage-*.txt \
            "$EVID"/exports-listing.txt "$EVID"/screen-*.txt "$EVID"/pace.txt "$EVID"/pace-*.txt \
            "$EVID"/control-*.txt "$EVID"/selftest-map.txt "$EVID"/s5-critical.txt \
-           "$EVID"/capture-loss.txt; do
+           "$EVID"/capture-loss.txt "$EVID"/dtrace-selftest.txt "$EVID"/observer-drain.txt \
+           "$EVID"/syscall-attempts.txt; do
     [ -f "$f" ] || continue
     echo "::group::$(basename "$f")"
     tail -n 120 "$f" | cut -c1-300
@@ -480,20 +481,35 @@ saved_mode() { grep -m1 -E '^mode = ' "$BABELFISHR_HOME/settings.toml" 2>/dev/nu
 start() {
   : > "$STATE"
   clang -O2 -Wall -o "$CAL/bfrcal-ctl" "$H/bfrcal.c"
-  cp "$CAL/bfrcal-ctl" "$CAL/bfrcal-child"
-  cp "$CAL/bfrcal-ctl" "$CAL/bfrcal-mark"
+  local n
+  for n in bfrcal-child bfrcal-mark bfrcal-quiet bfrcal-other bfrcal-hard; do
+    cp "$CAL/bfrcal-ctl" "$CAL/$n"
+  done
+  # Signed like the packaged app (ad hoc, hardened runtime).
+  codesign -s - -f -o runtime "$CAL/bfrcal-hard" > /dev/null 2>&1
+  remember PYBIN "$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
   local iface
   iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
   remember IFACE "$iface"
   {
     sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.model 2>/dev/null
     echo "runner: ${RUNNER_NAME:-} ${ImageOS:-} ${ImageVersion:-}"
+    echo "== csrutil status (as found; not changed)"; csrutil status 2>&1
     echo "default route interface: $iface"; ifconfig "$iface" | grep -E 'inet |status'
     tcpdump --version 2>&1 | head -2
-    echo "observer: tcpdump -n -tt -l -i pktap,all -k -B 16384; log stream (mDNSResponder); ps -axo every 1 s"
+    echo "observer: tcpdump -n -tt -l -i pktap,all -k -B 16384; log stream (mDNSResponder); ps -axo every 1 s; dtrace (observer-calibration/observe.d)"
     # Run 12 lost 871,951 packets in the kernel: a larger capture buffer.
     echo "bpf buffer limit: $(sudo -n sysctl -w debug.bpf_maxbufsize=16777216 2>&1)"
+    echo "timezone: $(date +%z)"
+    echo "== control signing"; codesign -dv "$CAL/bfrcal-hard" 2>&1 | grep -E '^CodeDirectory'
   } > "$EVID/environment.txt" 2>&1
+  # The calibrated syscall observer (observer-calibration run 2): every
+  # process's Internet-family connect/sendto/sendmsg with pid, parent,
+  # destination and errno, including attempts that fail before a packet.
+  {
+    echo "== compile observe.d"; sudo -n dtrace -Z -e -s "$H/../observer-calibration/observe.d"; echo "exit $?"
+  } > "$EVID/dtrace-selftest.txt" 2>&1
+  sudo -n dtrace -Z -q -s "$H/../observer-calibration/observe.d" -o "$RAW/dtrace.out" 2>> "$RAW/dtrace.err" &
   # stderr is appended to (not truncated) so loss() can interleave its requests.
   sudo -n tcpdump -n -tt -l -i pktap,all -k -B 16384 > "$RAW/packets.txt" 2>> "$RAW/tcpdump.err" &
   sleep 3
@@ -515,6 +531,17 @@ start() {
   ( while :; do t=$(now); ps -axo pid=,ppid=,comm= | sed "s|^|$t |"; sleep 1; done ) \
     > "$RAW/procs.log" 2>&1 &
   remember PS_LOOP "$!"
+  local i
+  for i in $(seq 1 30); do
+    grep -q '^READY' "$RAW/dtrace.out" 2>/dev/null && break
+    sleep 1
+  done
+  if grep -q '^READY' "$RAW/dtrace.out" 2>/dev/null; then
+    echo "dtrace observer: running (READY after ${i} s)" >> "$EVID/environment.txt"
+  else
+    { echo "dtrace observer: NOT RUNNING"; head -20 "$RAW/dtrace.err" | sed 's/^/  dtrace: /'; } \
+      >> "$EVID/environment.txt"
+  fi
   sleep 2
   mark "observers-started"
   loss observers-started
@@ -543,6 +570,15 @@ calibrate() {
   cal tcp6-direct-by-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 2001:db8::1 9 3000
   cal mdns-query "$CAL/bfrcal-ctl" mcast "$(ipconfig getifaddr "$IFACE")"
   cal bonjour-register-by-child "$CAL/bfrcal-ctl" spawn 6 /usr/bin/dns-sd -R bfrcal-calibration _bfrcal._tcp local 9
+  # The observer-calibration controls, folded in (unique ports name the attempt).
+  cal silent-child "$CAL/bfrcal-ctl" spawn 5 "$CAL/bfrcal-quiet"
+  cal tcp6-direct-by-hardened-child "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-hard" tcp 2001:db8::1 40006 3000
+  cal tcp6-direct-by-python-child "$CAL/bfrcal-ctl" spawn 10 "$PYBIN" -c "import os, socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.settimeout(3)
+try:
+    s.connect(('2001:db8::1', 40008)); print(f'python[{os.getpid()}] tcp 2001:db8::1:40008 -> connected')
+except OSError as e:
+    print(f'python[{os.getpid()}] tcp 2001:db8::1:40008 -> not connected: {e.strerror} (errno {e.errno})'); sys.exit(1)"
   mark "calibration-end"
 }
 
@@ -645,8 +681,13 @@ control() {   # control LABEL: the control process tries DNS and a connection
   local d=$?
   "$CAL/bfrcal-ctl" tcp example.com 80 3000 > "$EVID/outage-$1-tcp.txt" 2>&1
   local t=$?
+  # An unrelated origin (not a child of the control) tries at the same time,
+  # on its own port, so the observer must keep the two apart.
+  "$CAL/bfrcal-other" tcp 192.0.2.1 40005 2000 > "$EVID/outage-$1-unrelated.txt" 2>&1 &
+  local other=$!
   "$CAL/bfrcal-ctl" spawn 10 "$CAL/bfrcal-child" tcp 192.0.2.1 9 2000 \
     > "$EVID/outage-$1-direct.txt" 2>&1
+  wait "$other"
   sleep 2
   mark "S6-control-$1-end"
   say "control $1: dns rc=$d tcp rc=$t"
@@ -702,11 +743,29 @@ stop() {
   mark "observers-stopping"
   loss observers-stopping
   sleep 2
+  # SIGTERM for DTrace: started in the background of a non-interactive
+  # script it keeps SIGINT ignored (observer calibration run 2).
+  sudo -n pkill -TERM -x dtrace
   sudo -n pkill -INT -x tcpdump
   sudo -n pkill -f 'log stream --style syslog'
   [ -n "${PS_LOOP:-}" ] && kill "$PS_LOOP" 2>/dev/null
   [ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null
-  sleep 2
+  # Drain: copy only once each observer has exited and flushed; a copy made
+  # while one still runs is PARTIAL, and observer-drain.txt says so.
+  local name i
+  : > "$EVID/observer-drain.txt"
+  for name in dtrace tcpdump; do
+    for i in $(seq 1 60); do pgrep -x "$name" > /dev/null || break; sleep 0.5; done
+    if pgrep -x "$name" > /dev/null; then
+      echo "$name: STILL RUNNING after 30 s - its copy is PARTIAL" >> "$EVID/observer-drain.txt"
+    else
+      echo "$name: exited (drained)" >> "$EVID/observer-drain.txt"
+    fi
+  done
+  cp "$RAW/dtrace.out" "$EVID/dtrace.out" 2>/dev/null
+  cp "$RAW/dtrace.err" "$EVID/dtrace-stderr.txt" 2>/dev/null
+  echo "copied dtrace.out: $(grep -c . "$EVID/dtrace.out" 2>/dev/null) lines, sha256 $(shasum -a 256 "$EVID/dtrace.out" 2>/dev/null | awk '{print $1}')" \
+    >> "$EVID/observer-drain.txt"
   cp "$RAW/tcpdump.err" "$EVID/tcpdump-stderr.txt" 2>/dev/null
   # The resolver log as captured, every line (the analysis keeps and
   # classifies only the lines naming the test's processes).

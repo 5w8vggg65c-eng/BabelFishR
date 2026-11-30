@@ -24,6 +24,18 @@ assert str(run.get("id")) == sys.argv[1], "the artifact is not from the expected
 assert run.get("head_sha") == sys.argv[2], "the build run is not at the expected commit"
 assert a["name"] == "BabelFishR-macOS-arm64-dmg" and not a["expired"]
 PY
+# The artifact names its run but not the attempt: the run itself must have
+# had exactly the expected attempt (1), at the expected commit.
+curl -sSf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" -o build-run.json
+python3 - "$BUILD_RUN_ID" "$EXPECTED_COMMIT" "${EXPECTED_RUN_ATTEMPT:-1}" <<'PY' | tee -a "$OUT"
+import json, sys
+r = json.load(open("build-run.json"))
+print(f"build attempt: run {r['id']} attempt {r['run_attempt']} {r['status']}/{r['conclusion']} "
+      f"head {r['head_sha']}")
+assert str(r["id"]) == sys.argv[1] and r["head_sha"] == sys.argv[2]
+assert str(r["run_attempt"]) == sys.argv[3], "the build run is not at the expected attempt"
+PY
 curl -sSfL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
   "$API/zip" -o installer.zip
 unzip -q -o installer.zip

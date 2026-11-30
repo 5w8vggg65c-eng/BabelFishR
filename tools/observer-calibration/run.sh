@@ -197,7 +197,10 @@ stop_observers() {
   mark "observers-stopping"
   loss observers-stopping
   sleep 2
-  sudo -n pkill -INT -x dtrace
+  # SIGTERM for DTrace: started in the background of this non-interactive
+  # script, it inherits SIGINT ignored and keeps it so (calibration run 2:
+  # "STILL RUNNING after 30 s"); SIGTERM is not ignored and stops it cleanly.
+  sudo -n pkill -TERM -x dtrace
   sudo -n pkill -INT -x fs_usage
   sudo -n pkill -INT -x tcpdump
   [ -n "${PS_LOOP:-}" ] && kill "$PS_LOOP" 2>/dev/null

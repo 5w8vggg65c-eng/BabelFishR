@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import hashlib
+import ipaddress
 import json
 import pathlib
 import re
@@ -50,7 +52,8 @@ CLIENT = [re.compile(p) for p in (
     r"\bpid:\s*(\d+)\s*\(([^)]+)\)",
     r"\[(?:R|Q)\d+\][^()]*\((\d+)\)\s*([A-Za-z][\w.-]+)?")]
 LOGTIME = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)([+-]\d{4})")
-CONTROL_NAMES = ("bfrcal-ctl", "bfrcal-child", "bfrcal-mark", "dns-sd", "curl")
+CONTROL_NAMES = ("bfrcal-ctl", "bfrcal-child", "bfrcal-mark", "bfrcal-other", "bfrcal-quiet",
+                 "bfrcal-hard", "dns-sd", "curl")
 #: Marks that bracket the harness's own steps without starting a phase.
 PHASELESS = ("cli-", "gui-", "ctl-")
 
@@ -81,6 +84,16 @@ for line in lines(EVID / "timeline.tsv"):
         if marks and line.strip():
             marks[-1] = (marks[-1][0], marks[-1][1] + "; " + line.strip())
 marks.sort()
+# S5's precise boundary: the mode takes effect when the app writes its
+# settings (the mark's label carries that write time); the harness only
+# notices later (run 13: 264 ms). The S5-offline-saved phase starts at the write.
+harness_saved_mark = None
+for index, (t, name) in enumerate(marks):
+    written = re.search(r"written at ([0-9.]+)", name) if name.startswith("S5-offline-saved") else None
+    if written:
+        harness_saved_mark = t
+        marks[index] = (float(written.group(1)), name)
+marks.sort()
 
 app_pids = set()
 for line in lines(EVID / "app-pids.txt"):
@@ -101,7 +114,67 @@ while grew:
     app_pids |= {p for p, pp in parents.items() if pp in app_pids}
     app_pids |= {p for p, c in comms.items() if "/BabelFishR.app/" in c}
     grew = len(app_pids) != before
-helpers = {p: comms.get(p, "?") for p in sorted(app_pids)}
+
+# --- the syscall observer (DTrace, tools/observer-calibration/observe.d) -------
+# Every process's Internet-family connect/connectx/sendto/sendmsg with pid,
+# parent, destination (full port only with ph/pl) and the matched return,
+# plus process exec records. It sees attempts that fail before a packet.
+CALLS = ("CONNECT", "SENDTO", "SENDMSG", "CONNECTX")
+d_events, d_pending, d_unmatched, d_lines = [], {}, [], 0
+for raw in lines(RAW / "dtrace.out"):
+    parts = raw.split()
+    if not parts:
+        continue
+    kind, fields = parts[0], dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+    d_lines += 1
+    try:
+        t, pid = int(fields.get("t", "0")) / 1e9, int(fields.get("pid", "-1"))
+    except ValueError:
+        continue
+    if kind == "EXEC":
+        d_events.append({"kind": kind, "t": t, "pid": pid, "ppid": int(fields.get("ppid", "-1")),
+                         "name": fields.get("name", "")})
+    elif kind in CALLS:
+        event = {"kind": kind, "t": t, "pid": pid, "ppid": int(fields.get("ppid", "-1")),
+                 "tid": fields.get("tid"), "name": fields.get("name", ""),
+                 "fam": int(fields["fam"]) if "fam" in fields else None,
+                 "addr": fields.get("addr"), "port": None, "coherent": None,
+                 "ret": None, "errno": None, "paired": False, "line": raw.strip()}
+        if "port" in fields:
+            if "ph" in fields and "pl" in fields:
+                event["port"] = int(fields["ph"]) * 256 + int(fields["pl"])
+                event["coherent"] = event["port"] == int(fields["port"])
+            else:
+                event["port"] = int(fields["port"]) & 0xff    # low byte only (calibration run 1)
+        if event["addr"] and ":" in event["addr"]:
+            try:
+                event["addr"] = str(ipaddress.IPv6Address(event["addr"]))
+            except ValueError:
+                pass
+        d_pending[event["tid"]] = event
+        d_events.append(event)
+    elif kind == "RET":
+        event = d_pending.get(fields.get("tid"))
+        if event is not None and event["pid"] == pid and fields.get("call") == event["kind"].lower():
+            d_pending.pop(fields.get("tid"))
+            event.update(ret=int(fields.get("ret", "0")), errno=int(fields.get("errno", "0")),
+                         paired=True)
+        else:
+            d_unmatched.append(raw.strip())
+d_ready = any(l.startswith("READY") for l in lines(RAW / "dtrace.out"))
+d_err = [l.rstrip("\n") for l in lines(RAW / "dtrace.err")]
+d_exec_names = {}
+for e in d_events:
+    if e["kind"] == "EXEC":
+        d_exec_names.setdefault(e["pid"], []).append(e["name"])
+# The app's lineage from the kernel's exec records: its executables and every descendant.
+grew = True
+while grew:
+    before = len(app_pids)
+    app_pids |= {e["pid"] for e in d_events if e["kind"] == "EXEC"
+                 and (e["name"].startswith("BabelFishR") or e["ppid"] in app_pids)}
+    grew = len(app_pids) != before
+helpers = {p: comms.get(p) or "/".join(d_exec_names.get(p, ["?"])) for p in sorted(app_pids)}
 
 control_pids = set()
 for path in (sorted(EVID.glob("calibration-*.txt")) + sorted(EVID.glob("outage-*.txt"))
@@ -236,6 +309,68 @@ for line in lines(RAW / "packets.txt"):
 interest.close()
 all_app_packets = sorted((p for ps in app_packets.values() for p in ps), key=lambda p: p["t"])
 
+
+def is_new_connection(p):
+    """An outgoing SYN (not a SYN-ACK): the app opening a connection."""
+    return p["out"] and "S" in p["flags"] and "." not in p["flags"]
+
+
+# Every app packet gets a class. After S5's settings write a packet is a
+# teardown only on a flow that existed before the write, as a FIN/RST or a
+# zero-length ACK once that flow is closing; anything else is a new
+# connection, payload or unknown - and counts against Offline Field Use.
+settings_write = mark_time("S5-offline-saved")
+preswitch_flows = {p["flow"] for p in all_app_packets
+                   if settings_write is not None and p["t"] < settings_write}
+closing_flows = set()
+for p in all_app_packets:
+    if is_new_connection(p):
+        p["class"] = "new-connection"
+    elif p["len"] > 0 or not p["flags"]:
+        p["class"] = "payload"
+    elif p["flow"] in preswitch_flows and ("F" in p["flags"] or "R" in p["flags"]
+                                           or p["flow"] in closing_flows):
+        p["class"] = "teardown"
+    else:
+        p["class"] = "unknown"
+    if "F" in p["flags"] or "R" in p["flags"]:
+        closing_flows.add(p["flow"])
+
+# The app's attempts from the syscall observer: Internet-family destinations
+# (loopback excluded), with the matched return and whether a packet left.
+
+
+def is_loopback(addr):
+    return bool(addr) and (addr.startswith("127.") or addr == "::1")
+
+
+def attempt_outcome(e):
+    if not e["paired"]:
+        return "no matched return"
+    if e["errno"] == 36:
+        return "in progress"
+    if e["errno"] == 0 and e["ret"] is not None and e["ret"] >= 0:
+        return "ok"
+    if e["errno"] and e["ret"] is not None and e["ret"] < 0:
+        return f"failed errno {e['errno']}"
+    return f"contradictory (ret {e['ret']}, errno {e['errno']})"
+
+
+app_attempts = collections.defaultdict(list)    # phase -> [attempt]
+for e in d_events:
+    if e["kind"] not in CALLS or e["pid"] not in app_pids or is_loopback(e["addr"]):
+        continue
+    if e["kind"] != "CONNECTX" and e["fam"] not in (2, 30):
+        continue
+    sent = [p for p in all_app_packets if abs(p["t"] - e["t"]) <= 2 and p["out"]
+            and e["addr"] and p["dst"].rsplit(":", 1)[0] == e["addr"]]
+    outcome = attempt_outcome(e)
+    app_attempts[phase_at(e["t"])].append({
+        "t": round(e["t"], 6), "pid": e["pid"], "ppid": e["ppid"], "name": e["name"],
+        "op": e["kind"].lower(), "dest": f"{e['addr']}:{e['port']}" if e["addr"] else "(not decoded)",
+        "port_coherent": e["coherent"], "outcome": outcome, "packets_out_within_2s": len(sent),
+        "before_a_packet": outcome.startswith("failed") and not sent})
+
 # --- mDNSResponder: which client asked, and for what ---------------------------
 RESOLVER_OP = re.compile(r"\[(?P<req>[RQ]\d+)(?:->Q\d+)?\]\s+(?P<op>[A-Za-z_]+)\s+(?P<verb>[A-Za-z]+)")
 #: Operations that ask the resolver for something new: a lookup, a browse or
@@ -330,13 +465,42 @@ EXPECTED = {
                              "bfrcal-child", "packet"),
     "bonjour-register-by-child": ("Bonjour registration by dns-sd (child of bfrcal-ctl): "
                                   "announced by mDNSResponder", "dns-sd", "dns"),
+    "silent-child": ("a child of bfrcal-ctl that makes no network call", "bfrcal-quiet", "none"),
+    "tcp6-direct-by-hardened-child": ("TCP to [2001:db8::1]:40006 by an ad hoc hardened-runtime "
+                                      "child (fails before a packet)", "bfrcal-hard", "packet"),
+    "tcp6-direct-by-python-child": ("TCP to [2001:db8::1]:40008 by a Python child (re-executes "
+                                    "as Python; fails before a packet)", "python", "packet"),
 }
 OUTAGE = {
-    "before": "DNS and TCP to example.com by bfrcal-ctl, the network up (succeeds)",
+    "before": "DNS and TCP to example.com by bfrcal-ctl, the network up (succeeds); TCP to "
+              "192.0.2.1 by bfrcal-child and to 192.0.2.1:40005 by the unrelated bfrcal-other",
     "during": "DNS and TCP to example.com by bfrcal-ctl, and TCP straight to 192.0.2.1 "
-              "by bfrcal-child, the interface down (fail before a packet)",
-    "after": "DNS and TCP to example.com by bfrcal-ctl, the network back (succeeds)",
+              "by bfrcal-child and bfrcal-other, the interface down (fail before a packet)",
+    "after": "DNS and TCP to example.com by bfrcal-ctl, the network back (succeeds); TCP to "
+             "192.0.2.1 by bfrcal-child and bfrcal-other",
 }
+
+
+def exec_names(pid):
+    return [n.lower() for n in d_exec_names.get(pid, [])]
+
+
+def syscall_view(key, process):
+    """What the syscall observer saw in a probe window: every control-family
+    call there, and whether the expected process made one (by its exec chain)."""
+    window = next(((s, e) for s, e, k in probe_windows if k == key), None)
+    if window is None:
+        return [], False, False
+    calls = [e for e in d_events if e["kind"] in CALLS and window[0] <= e["t"] < window[1] + 0.5
+             and (e["name"].lower().startswith(CONTROL_NAMES) or e["name"].lower().startswith("python")
+                  or any(n.startswith("python") for n in exec_names(e["pid"])))]
+    mine = [e for e in calls if e["name"].lower().startswith(process)
+            or any(n.startswith(process) for n in exec_names(e["pid"]))]
+    started = any(e["kind"] == "EXEC" and window[0] <= e["t"] < window[1] + 0.5
+                  and e["name"].lower().startswith(process) for e in d_events)
+    text = [f"{e['name']}:{e['pid']}<-{e['ppid']} {e['kind'].lower()} "
+            f"{e['addr']}:{e['port']} {attempt_outcome(e)}" for e in calls][:6]
+    return text, bool(mine), started
 calibration = []
 for t, name in marks:
     match = re.match(r"cal-(\d+)-start (\S+)", name)
@@ -381,6 +545,19 @@ for t, name in marks:
                                if "tcp " in l][:1]
     attributed_packets = sorted({f"{p['proc']} eproc {p['eproc'] or '-'} -> {p['dst']}"
                                  for p in own})[:6]
+    # Around the outage the network attempts are the direct ones, by the
+    # control's child and by the unrelated origin; the control's own DNS and
+    # TCP fail in the resolver before any connect.
+    calls_seen, syscall_ok, started = syscall_view(key, "bfrcal-child" if outage else process)
+    by_resolver = any(c.startswith(process) for c in clients)
+    silent = match is not None and kind == "none"
+    unrelated = None
+    if outage:
+        window = next(((s, e) for s, e, k in probe_windows if k == key), None)
+        ctl_pids = {e["pid"] for e in d_events if e["kind"] == "EXEC" and e["name"] == "bfrcal-ctl"}
+        others = [e for e in d_events if e["kind"] in CALLS and window
+                  and window[0] <= e["t"] < window[1] + 0.5 and e["name"].startswith("bfrcal-other")]
+        unrelated = (bool(others) and all(e["ppid"] not in ctl_pids for e in others)) if d_events else None
     calibration.append({
         "attempt": what, "expected": expected, "expected_process": process,
         "control_output": result[:3],
@@ -388,18 +565,17 @@ for t, name in marks:
         "packet_examples": attributed_packets,
         "resolver_packets_attributed_to": resolver,
         "resolver_log_clients": clients,
-        "attributable": bool(own) or any(c.startswith(process) for c in clients),
-        "via": ("packet metadata" if own else "") +
-               (" + resolver log" if any(c.startswith(process) for c in clients) else ""),
+        "syscall_calls": calls_seen,
+        "unrelated_origin_separate": unrelated,
+        "attributable": (started and not syscall_ok and not own) if silent
+        else bool(own) or by_resolver or syscall_ok,
+        "via": ("syscall observer: started, no network call" if silent else
+                " + ".join(v for v, ok in (("packet metadata", own), ("resolver log", by_resolver),
+                                            ("syscall observer", syscall_ok)) if ok)),
     })
 
 
 # --- per phase -----------------------------------------------------------------
-def is_new_connection(p):
-    """An outgoing SYN (not a SYN-ACK): the app opening a connection."""
-    return p["out"] and "S" in p["flags"] and "." not in p["flags"]
-
-
 phases = []
 seen = set()
 for _, name in marks:
@@ -408,13 +584,20 @@ for _, name in marks:
     seen.add(name)
     packets = app_packets.get(name, [])
     dns = dns_app.get(name, [])
+    attempts = app_attempts.get(name, [])
     by_kind = collections.defaultdict(list)
     for d in dns:
         by_kind[d["kind"]].append(d)
+    classes = collections.Counter(p.get("class", "unknown") for p in packets)
     phases.append({
         "phase": name, "expectation": expectation(name),
         "app_packets": len(packets),
         "app_packets_out": sum(1 for p in packets if p["out"]),
+        "app_packets_teardown": classes["teardown"],
+        "app_packet_classes": dict(classes),
+        "app_syscall_attempts": len(attempts),
+        "app_syscall_failed_before_a_packet": sum(1 for a in attempts if a["before_a_packet"]),
+        "app_syscall_examples": attempts[:4],
         "app_new_connections": sum(1 for p in packets if is_new_connection(p)),
         "app_packet_destinations": collections.Counter(p["dst"] for p in packets).most_common(8),
         "app_dns_requests": len(by_kind["request"]),
@@ -430,7 +613,13 @@ for _, name in marks:
     })
 
 offline = [p for p in phases if p["expectation"].startswith("offline")]
-offline_violations = [p for p in offline if p["app_packets"] or p["app_dns_requests"]]
+# A violation: any app packet other than the teardown of a flow opened before
+# the S5 settings write, any resolver request, any syscall attempt to an
+# Internet destination (including one that failed before a packet).
+offline_violations = [p for p in offline if p["app_packets"] - p["app_packets_teardown"]
+                      or p["app_dns_requests"] or p["app_syscall_attempts"]]
+offline_packet_teardowns = [{"phase": p["phase"], "packets": p["app_packets_teardown"]}
+                            for p in offline if p["app_packets_teardown"]]
 offline_review = [p for p in offline if p["app_dns_unknown"] or p["app_dns_connections"]]
 offline_teardowns = [{"phase": p["phase"], "events": p["app_dns_other_events"]}
                      for p in offline if p["app_dns_teardowns"]]
@@ -641,7 +830,88 @@ for path in sorted(EVID.glob("cli-*.txt")):
         r"exit status|transmission\(s\) detected|transcribed|Wrote|FAIL|ok:|error", line,
         re.I)][-6:]
 
+# --- the evidence itself: SIP as found, the syscall observer, archived vs analysed --
+sip = next((l.strip() for l in lines(EVID / "environment.txt")
+            if "System Integrity Protection status" in l), "SIP state not recorded")
+
+
+def file_facts(path):
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    return {"bytes": len(data), "lines": data.count(b"\n"),
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+raw_trace, archived_trace = file_facts(RAW / "dtrace.out"), file_facts(EVID / "dtrace.out")
+drain = [l.strip() for l in lines(EVID / "observer-drain.txt") if l.strip()]
+stopping = mark_time("observers-stopping")
+trace_times = [int(m.group(1)) / 1e9 for m in (re.search(r"\bt=(\d+)", l) for l in lines(RAW / "dtrace.out")) if m]
+coverage = {"first_record": utc(min(trace_times)) if trace_times else None,
+            "last_record": utc(max(trace_times)) if trace_times else None,
+            "observers_started": utc(mark_time("observers-started")),
+            "observers_stopping": utc(stopping)}
+coverage["covers_run"] = bool(trace_times) and mark_time("observers-started") is not None and \
+    min(trace_times) <= mark_time("observers-started") and \
+    max(trace_times) >= (stopping or max(t for t, _ in marks))
+d_drops = [l for l in d_err if "drop" in l.lower()]
+d_probe_errors = [l for l in d_err if "error on enabled probe" in l]
+problems = []
+if raw_trace is None:
+    problems.append("the raw dtrace.out is MISSING: no syscall observation")
+elif not d_ready:
+    problems.append("DTrace never reported READY")
+if stopping is None:
+    problems.append("interim analysis: the observers are still running; the archived copy is "
+                    "made when they stop")
+else:
+    if archived_trace is None:
+        problems.append("the archived dtrace.out is MISSING")
+    elif raw_trace is not None and archived_trace != raw_trace:
+        problems.append(f"archived dtrace.out ({archived_trace['lines']} lines) differs from the "
+                        f"one analysed ({raw_trace['lines']} lines)")
+    if not drain:
+        problems.append("no observer-drain record")
+    problems += [l for l in drain if "PARTIAL" in l]
+if d_drops or d_probe_errors:
+    problems.append(f"DTrace reported {len(d_drops)} drop lines and {len(d_probe_errors)} probe errors")
+if d_unmatched:
+    problems.append(f"{len(d_unmatched)} syscall returns matched no call")
+if raw_trace is not None and not coverage["covers_run"]:
+    problems.append("the syscall trace does not cover the whole run")
+integrity = {"raw": raw_trace, "archived": archived_trace,
+             "archived_equals_analysed": raw_trace is not None and raw_trace == archived_trace,
+             "drain": drain or None, "coverage": coverage, "problems": problems}
+selftest = [l.strip() for l in lines(EVID / "cli-selftest-fresh.txt")
+            if re.search(r"SELFTEST|task \d|exit status", l, re.I)][-6:]
+controls_live = {c["attempt"]: c["attributable"] for c in calibration
+                 if c["attempt"].startswith(("outage-", "control-"))}
+offline_attempts = [dict(a, phase=p["phase"]) for p in offline for a in p["app_syscall_examples"]]
+syscall_lines = [f"SIP as found: {sip}",
+                 f"syscall observer: ready={d_ready}, records={d_lines}, calls by the app "
+                 f"(Internet destinations) {sum(len(v) for v in app_attempts.values())}",
+                 f"evidence problems: {problems or 'none'}",
+                 f"archived dtrace.out equals the analysed one: {integrity['archived_equals_analysed']}",
+                 f"coverage: {coverage}",
+                 f"S5 boundary: settings written {utc(settings_write)}, harness mark "
+                 f"{utc(harness_saved_mark)}", "app attempts by phase:"]
+syscall_lines += [f"  {p['phase'][:60]} [{p['expectation']}]: {p['app_syscall_attempts']} "
+                  f"({p['app_syscall_failed_before_a_packet']} failed before a packet)"
+                  for p in phases if p["app_syscall_attempts"]] or ["  none"]
+syscall_lines += ["offline attempts (examples):"] + [f"  {a}" for a in offline_attempts[:10]]
+(EVID / "syscall-attempts.txt").write_text("\n".join(syscall_lines) + "\n", encoding="utf-8")
+
 summary = {
+    "sip": sip,
+    "evidence_integrity": integrity,
+    "syscall_observer": {"ready": d_ready, "records": d_lines, "unmatched_returns": len(d_unmatched),
+                         "drops": d_drops[:5], "probe_errors": len(d_probe_errors),
+                         "app_attempts_by_phase": {p["phase"]: p["app_syscall_attempts"]
+                                                   for p in phases if p["app_syscall_attempts"]}},
+    "s5_boundary": {"settings_write": settings_write, "harness_mark": harness_saved_mark},
+    "offline_packet_teardowns": offline_packet_teardowns,
+    "controls_live": controls_live,
+    "selftest": selftest,
     "observer": {"packets_captured": total, "first": first_t, "last": last_t,
                  "resolver_log_lines": dns_lines},
     "app_processes": {str(k): v for k, v in helpers.items()},
@@ -663,6 +933,11 @@ summary = {
 out = ["# Packaged Offline Field Use verification - evidence summary", ""]
 out.append(f"Packets captured with process metadata: {total}; mDNSResponder log lines: "
            f"{dns_lines}.")
+out += ["", "## Syscall observer and evidence", ""] + [f"    {l}" for l in syscall_lines]
+out += ["", f"Controls live (before/during/after): {controls_live}",
+        f"Offline packet teardowns (flows opened before the S5 write; not requests): "
+        f"{offline_packet_teardowns or 'none'}",
+        f"Packaged self-test: {' / '.join(selftest) or 'not run'}"]
 out += ["", "## Calibration (synthetic control traffic)", "",
         "| attempt | expected | control said | attributed to expected process | via | resolver packets shown as | resolver log clients |",
         "|---|---|---|---|---|---|---|"]
@@ -684,8 +959,10 @@ for row in phases:
                f"{row['app_dns_requests']} | {row['app_dns_teardowns']} | "
                f"{row['app_dns_connections']} | {row['app_dns_unknown']} | "
                f"{', '.join(f'{d} ({n})' for d, n in row['app_packet_destinations']) or '-'} |")
-out += ["", f"Offline phases with app packets or resolver requests: {len(offline_violations)}"
-        + "".join(f"\n- {p['phase']}: {p['app_packets']} packets, {p['app_dns_requests']} requests"
+out += ["", f"Offline phases with app packets (other than teardown), resolver requests or syscall "
+        f"attempts: {len(offline_violations)}"
+        + "".join(f"\n- {p['phase']}: {p['app_packets']} packets ({p['app_packet_classes']}), "
+                  f"{p['app_dns_requests']} requests, {p['app_syscall_attempts']} syscall attempts"
                   for p in offline_violations),
         f"Offline phases with resolver events to review (unknown or connection opened): "
         f"{len(offline_review)}" + "".join(f"\n- {p['phase']}: {p['app_dns_other_events']}"
@@ -737,18 +1014,31 @@ if ANNOTATE:
            f"{len([s for s in requested if 'received' in s])}/{len(requested)}; windows "
            + "; ".join(f"{w['from']}->{w['to']} drop {w['dropped']}/{w['received']}"
                        for w in loss_windows))
-    controls = [c for c in calibration if c["attempt"].startswith(("control-", "pace-"))]
-    notice("Controls in S5",
-           "; ".join(f"{c['attempt']}: {'yes' if c['attributable'] else 'NO'} "
-                     f"({c['packets_attributed_to_expected_process']} pkts{c['via'] and ', ' + c['via']}) "
-                     f"{' / '.join(c['control_output'][:1])}" for c in controls) or "none")
+    controls = [c for c in calibration if c["attempt"].startswith(("control-", "pace-", "outage-"))
+                or c["attempt"] in ("tcp6-direct-by-child", "mdns-query", "silent-child",
+                                    "tcp6-direct-by-hardened-child", "tcp6-direct-by-python-child")]
+    notice("Controls",
+           "; ".join(f"{c['attempt']}: {'yes' if c['attributable'] else 'NO'} ({c['via'] or '-'})"
+                     for c in controls) or "none")
     notice("Offline phases",
            f"violations {len(offline_violations)}: "
-           + ("; ".join(f"{p['phase'][:40]} {p['app_packets']} pkts/{p['app_dns_requests']} req"
+           + ("; ".join(f"{p['phase'][:40]} {p['app_packets']} pkts {p['app_packet_classes']}/"
+                        f"{p['app_dns_requests']} req/{p['app_syscall_attempts']} syscalls"
                         for p in offline_violations) or "none")
-           + f"; review {len(offline_review)}; resolver teardowns "
+           + f"; review {len(offline_review)}; packet teardowns {offline_packet_teardowns or 'none'}"
+           + "; resolver teardowns "
            + ("; ".join(f"{t['phase'][:30]}: {len(t['events'])}" for t in offline_teardowns)
               or "none"))
+    notice("Observer and evidence",
+           f"{sip}; dtrace ready={d_ready} records={d_lines} unmatched returns {len(d_unmatched)}; "
+           f"archived=analysed {integrity['archived_equals_analysed']}; coverage "
+           f"{coverage['first_record']}..{coverage['last_record']} covers run "
+           f"{coverage['covers_run']}; problems {problems or 'none'}")
+    notice("App syscall attempts",
+           f"by phase {summary['syscall_observer']['app_attempts_by_phase'] or 'none'}; offline "
+           f"examples {[(a['phase'][:24], a['op'], a['dest'], a['outcome']) for a in offline_attempts[:4]]}; "
+           f"S5 write {utc(settings_write)} vs harness mark {utc(harness_saved_mark)}")
+    notice("Packaged self-test", " / ".join(selftest) or "not run")
     s6 = [p for p in phases if p["phase"].startswith("S6-")]
     notice("S6 network loss and return",
            f"{len(s6)} phases; app packets {sum(p['app_packets'] for p in s6)}, resolver requests "

@@ -27,6 +27,7 @@ jobs:
       actions: read            # download the installer artifact of the build run
     env:
       BUILD_RUN_ID: "46233742172"
+      EXPECTED_RUN_ATTEMPT: "1"
       INSTALLER_ARTIFACT_ID: "15299533712"
       EXPECTED_COMMIT: 2aa3d3d0aac2bdc4fd76662b000bbd8a986dfb4b
       EXPECTED_DMG_SHA256: fa2f85eaf94e546e62455a2e9a0837a77a5de306ea110257c6fe5c1e5876f0b1
@@ -91,9 +92,11 @@ jobs:
 
       # The analysis against run 12's saved record (fixtures/run12): its one
       # flagged resolver line is a teardown, its real lookups still count.
-      - name: Analysis regression check (run 12 record)
+      - name: Analysis regression checks (run 12 record, synthetic observer cases)
         if: always()
-        run: python3 tools/offline-verification/test_analyze.py
+        run: |
+          python3 -B tools/offline-verification/test_analyze.py
+          python3 -B tools/observer-calibration/test_analyze.py
 
       - name: Upload the evidence
         if: always()

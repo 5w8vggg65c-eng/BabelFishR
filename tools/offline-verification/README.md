@@ -44,5 +44,18 @@ on the runner appear as packet counts by name. Resolver lines are classified
 request; the opening or teardown of a resolver connection is reported apart,
 and an operation it does not know is listed for review. The raw resolver log
 is kept (`resolver-raw.log`); the raw capture stays on the runner.
+
+The calibrated syscall observer (`../observer-calibration/observe.d`, DTrace)
+runs for the whole job: every Internet-family `connect`, `connectx`,
+`sendto` and `sendmsg` with pid, parent, full destination port and the
+matched return, so an attempt by the app or a helper that fails before any
+packet (no route, interface down) is attributed. The calibration controls
+of that harness are folded in (silent child, hardened-runtime and Python
+children, an unrelated origin beside each outage control). DTrace is stopped
+with SIGTERM and drained before its trace is copied; the analysis requires
+the archived trace to equal the analysed one byte for byte, reports SIP as
+found, and draws S5's boundary at the settings write, counting a packet
+after it as a teardown only on a flow opened before it.
+`fetch_installer.sh` also checks the build run's attempt.
 `test_analyze.py` checks the analysis against run 12's saved record
 (`fixtures/run12`).
