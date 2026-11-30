@@ -12,6 +12,14 @@ Python child that re-executes as "Python" (and its fallback line); a
 low-byte-only trace like calibration run 1, which must stay PARTIAL; and the
 evidence checks (archived vs analysed, an earlier analysis's count, a
 missing drain record).
+
+The verdict rules: a complete positive and failure control; and what must
+not calibrate - the wrong operation, a missing return, an unexpected
+successful connection, contradictory port fields, the wrong address family,
+a return for another operation or from another pid, capture loss not
+measured or not zero, a multicast send that went out (a live send, not a
+pre-packet failure) or returned OK without a packet, and a missing raw or
+archived trace.
 """
 
 from __future__ import annotations
@@ -43,14 +51,21 @@ class Run:
     def exec(self, t, pid, ppid, name):
         self.dtrace.append(f"EXEC t={ns(t)} pid={pid} ppid={ppid} name={name}")
 
-    def call(self, t, kind, pid, ppid, name, fam, addr, port, errno):
+    def call(self, t, kind, pid, ppid, name, fam, addr, port, errno, ret=True, retval=None,
+             ret_call=None, ret_pid=None, port_field=None):
+        """One call and (unless ret=False) its return. ret_call/ret_pid make a
+        return that does not match the call; port_field prints a port= that
+        contradicts the raw bytes, which always encode `port`."""
         self.tid += 1
-        ports = (f"port={port} ph={port >> 8} pl={port & 0xff}" if self.width == "full"
+        printed = port if port_field is None else port_field
+        ports = (f"port={printed} ph={port >> 8} pl={port & 0xff}" if self.width == "full"
                  else f"port={port & 0xff}")
         self.dtrace.append(f"{kind} t={ns(t)} pid={pid} ppid={ppid} tid={self.tid} name={name} "
                            f"fd=3 fam={fam} {ports} addr={addr}")
-        self.dtrace.append(f"RET t={ns(t + 0.0001)} pid={pid} tid={self.tid} call={kind.lower()} "
-                           f"ret={-1 if errno else 0} errno={errno}")
+        if ret:
+            value = retval if retval is not None else (-1 if errno else 0)
+            self.dtrace.append(f"RET t={ns(t + 0.0001)} pid={ret_pid or pid} tid={self.tid} "
+                               f"call={ret_call or kind.lower()} ret={value} errno={errno}")
         tod = dt.datetime.fromtimestamp(B + t, dt.timezone.utc).strftime("%H:%M:%S.%f")
         self.fs.append(f"{tod}  {kind.lower():20s} F=3   [{errno:3d}]   0.000100   {name}.{self.tid}")
         return self.tid
@@ -92,7 +107,9 @@ class Run:
             self.packet(100.31, 115, "bfrcal-child", "93.184.215.14", 80)
         return self
 
-    def analyse(self, tmp, archived=None, prior=None, drain=True):
+    def analyse(self, tmp, archived=None, prior=None, drain=True, loss=None, raw_trace=True,
+                archived_trace=True):
+        """loss: {window: "missing" (no counters) or N (N packets dropped)}."""
         ev, raw = pathlib.Path(tmp, "evidence"), pathlib.Path(tmp, "raw")
         ev.mkdir(); raw.mkdir()
         marks = [(1, "observers-started")]
@@ -102,8 +119,10 @@ class Run:
         (ev / "environment.txt").write_text("System Integrity Protection status: disabled.\n"
                                             "timezone: +0000\n")
         trace = "\n".join(self.dtrace) + "\n"
-        (raw / "dtrace.out").write_text(trace)
-        (ev / "dtrace.out").write_text(archived if archived is not None else trace)
+        if raw_trace:
+            (raw / "dtrace.out").write_text(trace)
+        if archived_trace:
+            (ev / "dtrace.out").write_text(archived if archived is not None else trace)
         if drain:
             (ev / "observer-drain.txt").write_text("dtrace: exited (drained)\n")
         if prior is not None:
@@ -111,11 +130,16 @@ class Run:
         (raw / "packets.txt").write_text("\n".join(self.packets) + "\n")
         (raw / "fs_usage.out").write_text("\n".join(self.fs) + "\n")
         (raw / "procs.log").write_text("\n".join(self.procs) + "\n")
-        stats, count = "", 100
+        stats, count, dropped = "", 100, 0
         for name, start in WINDOWS:
+            if (loss or {}).get(name) == "missing":
+                continue
             for side, at in (("before", start + 0.05), ("after", start + 4)):
+                if side == "after" and isinstance((loss or {}).get(name), int):
+                    dropped += loss[name]
                 stats += (f"STATS-REQUEST {B + at:.6f} {name}-{side}\ntcpdump: {count} packets "
-                          f"captured, {count} packets received by filter, 0 packets dropped by kernel\n")
+                          f"captured, {count} packets received by filter, {dropped} packets "
+                          f"dropped by kernel\n")
                 count += 10
         (raw / "tcpdump.err").write_text(stats)
         subprocess.run([sys.executable, "-I", str(HERE / "analyze.py"), str(ev), str(raw)],
@@ -224,6 +248,100 @@ def main() -> int:
         Run().standard(), lambda s: [
             ("drain", any("no observer-drain record" in p for p in s["evidence_integrity"]["problems"]))],
         drain=False))
+
+    # --- verdict rules: what may and may not calibrate a control ------------------
+    results.append(case("complete positive and failure controls: every requirement met",
+        Run().standard(), lambda s: [
+            ("positive connected", v(s, "positive-child").startswith("ATTRIBUTED: connected")),
+            ("positive call sound", (lambda c: c["return_matched"] and c["family"] == 2
+                                     and c["port_width"] == "full" and c["port_coherent"])(
+                s["by"]["positive-child"]["intended_call"])),
+            ("failure verified", v(s, "ipv6-child").startswith("ATTRIBUTED: failed before a packet")
+             and s["by"]["ipv6-child"]["failed_before_packet"] is True),
+            ("multicast failure is a pre-packet failure",
+             v(s, "mcast").startswith("ATTRIBUTED: failed (pre-packet failure) before a packet")),
+            ("no unmatched returns", s["observer"]["unmatched_returns"] == 0)]))
+
+    def ipv6(**call):
+        """The ipv6-child control with one altered call from child 105."""
+        run = Run().standard(skip=("ipv6-child",))
+        run.exec(30.1, 104, SHELL, "bfrcal-ctl"); run.exec(30.2, 105, 104, "bfrcal-child")
+        args = dict(kind="CONNECT", fam=30, port=40002, errno=65)
+        args.update(call)
+        run.call(30.3, args.pop("kind"), 105, 104, "bfrcal-child", args.pop("fam"), V6,
+                 args.pop("port"), args.pop("errno"), **args)
+        return run
+
+    def not_calibrated(s, reason):
+        r = s["by"]["ipv6-child"]
+        return [("not calibrated", v(s, "ipv6-child").startswith("OBSERVED, NOT CALIBRATED")),
+                ("reason given", reason in v(s, "ipv6-child")),
+                ("observation kept", len(r["observed_calls_to_destination"]) == 1),
+                ("no failure claimed", r["failed_before_packet"] is False)]
+
+    results.append(case("wrong operation (sendto returning 65): observed, not calibrated",
+        ipv6(kind="SENDTO"), lambda s: not_calibrated(s, "operation sendto (expected connect)")))
+    results.append(case("missing return: observed, not calibrated",
+        ipv6(ret=False), lambda s: not_calibrated(s, "no return matched by pid, thread and operation")))
+    results.append(case("unexpected successful connection (ret 0, errno 0, no packet): not a failure",
+        ipv6(errno=0, retval=0), lambda s: [
+            ("not a failure", v(s, "ipv6-child").startswith("OBSERVED, NOT A FAILURE")),
+            ("no failure claimed", s["by"]["ipv6-child"]["failed_before_packet"] is False)]))
+    results.append(case("contradictory port fields (port=66, raw bytes 40002): not calibrated",
+        ipv6(port_field=66), lambda s: not_calibrated(
+            s, "contradictory port fields (port=66, raw bytes give 40002)") + [
+            ("reported", len(s["observer"]["port_inconsistent"]) == 1)]))
+    results.append(case("wrong address family (AF_INET for an IPv6 destination): not calibrated",
+        ipv6(fam=2), lambda s: not_calibrated(s, "address family 2 (expected 30)")))
+    results.append(case("return for another operation: no matched return, reported",
+        ipv6(ret_call="sendto"), lambda s: not_calibrated(
+            s, "no return matched by pid, thread and operation") + [
+            ("unmatched return reported", s["observer"]["unmatched_returns"] == 1)]))
+    results.append(case("return from another pid: no matched return, reported",
+        ipv6(ret_pid=999), lambda s: not_calibrated(
+            s, "no return matched by pid, thread and operation") + [
+            ("unmatched return reported", s["observer"]["unmatched_returns"] == 1)]))
+    results.append(case("capture loss not measured: the no-packet conclusion is unverified",
+        Run().standard(), lambda s: [
+            ("unverified", v(s, "ipv6-child").startswith(
+                "FAILED, NO-PACKET UNVERIFIED (capture loss NOT MEASURED")),
+            ("no failure claimed", s["by"]["ipv6-child"]["failed_before_packet"] is False)],
+        loss={"ipv6-child": "missing"}))
+    results.append(case("capture dropped packets: the no-packet conclusion is unverified",
+        Run().standard(), lambda s: [
+            ("unverified", v(s, "ipv6-child").startswith(
+                "FAILED, NO-PACKET UNVERIFIED (capture dropped 3")),
+            ("no failure claimed", s["by"]["ipv6-child"]["failed_before_packet"] is False),
+            ("other windows unaffected", v(s, "ipv6-hardened").startswith("ATTRIBUTED"))],
+        loss={"ipv6-child": 3}))
+
+    live = Run().standard(skip=("mcast",))
+    live.exec(40.1, 106, SHELL, "bfrcal-ctl")
+    live.call(40.3, "SENDTO", 106, SHELL, "bfrcal-ctl", 2, "224.0.0.251", 5353, 0, retval=36)
+    live.packet(40.31, 106, "bfrcal-ctl", "224.0.0.251", 5353)
+    results.append(case("multicast live send: a different result from a pre-packet failure",
+        live, lambda s: [
+            ("live send", v(s, "mcast").startswith("ATTRIBUTED: live send, 1 packets")),
+            ("not a pre-packet failure", s["by"]["mcast"]["failed_before_packet"] is False)]))
+
+    silent_send = Run().standard(skip=("mcast",))
+    silent_send.exec(40.1, 106, SHELL, "bfrcal-ctl")
+    silent_send.call(40.3, "SENDTO", 106, SHELL, "bfrcal-ctl", 2, "224.0.0.251", 5353, 0, retval=36)
+    results.append(case("multicast send returning OK with no packet: checked, not attributed",
+        silent_send, lambda s: [
+            ("check", v(s, "mcast").startswith("CHECK: send returned OK but no packet"))]))
+
+    results.append(case("raw trace missing: reported, nothing attributed",
+        Run().standard(), lambda s: [
+            ("reported", any("raw dtrace.out (RAW_DIR) is MISSING" in p
+                             for p in s["evidence_integrity"]["problems"])),
+            ("not seen", v(s, "ipv6-child").startswith("NOT SEEN"))],
+        raw_trace=False))
+    results.append(case("archived trace missing: reported",
+        Run().standard(), lambda s: [
+            ("reported", any("archived dtrace.out (EVIDENCE_DIR) is MISSING" in p
+                             for p in s["evidence_integrity"]["problems"]))],
+        archived_trace=False))
 
     passed = sum(results)
     print(f"{passed} of {len(results)} cases passed")

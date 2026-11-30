@@ -120,6 +120,11 @@ drain = [l.strip() for l in lines(EVID / "observer-drain.txt") if l.strip()]
 integrity = {"analysed": analysed, "archived": archived, "drain_record": drain or None,
              "earlier_analysis_records": prior}
 problems = []
+if analysed is None:
+    problems.append("the raw dtrace.out (RAW_DIR) is MISSING: nothing was analysed from it")
+if archived is None:
+    problems.append("the archived dtrace.out (EVIDENCE_DIR) is MISSING: the analysed trace "
+                    "cannot be checked against the evidence")
 if analysed and archived and analysed != archived:
     problems.append(f"archived dtrace.out ({archived['lines']} lines) differs from the one "
                     f"analysed ({analysed['lines']} lines)")
@@ -133,7 +138,7 @@ problems += [l for l in drain if "PARTIAL" in l]
 integrity["problems"] = problems
 
 # --- the syscall observer -----------------------------------------------------------
-events, pending, execs = [], {}, {}
+events, pending, execs, unpaired_returns = [], {}, {}, []
 observer_lines = 0
 for raw in lines(RAW / "dtrace.out"):
     parts = raw.split()
@@ -158,13 +163,17 @@ for raw in lines(RAW / "dtrace.out"):
                  "fam": int(fields["fam"]) if "fam" in fields else (
                      int(fields["domain"]) if "domain" in fields else None),
                  "addr": fields.get("addr"), "errno": None, "ret": None, "line": raw.strip()}
+        event["ret_paired"] = False
         if "port" in fields:
+            # port= as printed, and (newer traces) the two raw bytes. A full
+            # port is only accepted when both agree; see dest_state().
+            event["port_field"] = int(fields["port"])
             if "ph" in fields and "pl" in fields:
                 full = int(fields["ph"]) * 256 + int(fields["pl"])
                 event.update(port=full, width="full",
-                             consistent=(full == int(fields["port"])))
+                             consistent=(full == event["port_field"]))
             else:
-                event.update(port=int(fields["port"]) & 0xff, width="low-byte", consistent=None)
+                event.update(port=event["port_field"] & 0xff, width="low-byte", consistent=None)
         if event["addr"] and ":" in event["addr"]:
             try:
                 event["addr"] = str(ipaddress.IPv6Address(event["addr"]))
@@ -176,10 +185,16 @@ for raw in lines(RAW / "dtrace.out"):
             pending[event["tid"]] = event
         events.append(event)
     elif kind == "RET":
-        event = pending.pop(fields.get("tid"), None)
-        if event is not None:
+        # A return belongs to the call only if pid, thread and call name all match.
+        event = pending.get(fields.get("tid"))
+        if (event is not None and event["pid"] == pid
+                and fields.get("call") == event["kind"].lower()):
+            pending.pop(fields.get("tid"))
             event["ret"], event["errno"] = int(fields.get("ret", "0")), int(fields.get("errno", "0"))
+            event["ret_paired"] = True
             event["line"] += " | " + raw.strip()
+        else:
+            unpaired_returns.append(raw.strip())
 observer_ready = any(l.startswith("READY") for l in lines(RAW / "dtrace.out"))
 dtrace_err = [l.rstrip("\n") for l in lines(RAW / "dtrace.err")]
 drops = [l for l in dtrace_err if "drop" in l.lower()]
@@ -276,18 +291,61 @@ def call_text(e):
         return None
     dest = f"{e['addr']}:{e['port']}" if e.get("addr") else None
     return {"t": utc(e["t"]), "pid": e["pid"], "ppid": e["ppid"], "tid": e["tid"],
-            "name": e["name"], "op": e["kind"].lower(), "dest": dest, "port_width": e.get("width"),
-            "family": e["fam"], "ret": e["ret"], "errno": e["errno"],
+            "name": e["name"], "op": e["kind"].lower(), "dest": dest, "family": e["fam"],
+            "port_width": e.get("width"), "port_field": e.get("port_field"),
+            "port_coherent": e.get("consistent"), "return_matched": e.get("ret_paired", False),
+            "ret": e["ret"], "errno": e["errno"],
             "errno_name": ERRNO.get(e["errno"], str(e["errno"])) if e["errno"] is not None else None}
 
 
+def expected_family(addr):
+    """AF_INET6 (30) for an IPv6 destination, AF_INET (2) otherwise (the
+    positives connect to example.com by name, which bfrcal resolves as IPv4)."""
+    return 30 if addr and ":" in addr else 2
+
+
 def dest_state(e, addr, port):
-    """'full' (exact), 'low-byte' (partial candidate) or None (another destination)."""
+    """How a call's recorded destination relates to the intended one:
+    'full' (the address and a coherent full port), 'low-byte' (only an old
+    trace's low byte, which cannot prove a port), 'incoherent' (port= and the
+    raw bytes disagree while either names the port), or None (elsewhere)."""
     if port is None or e.get("port") is None or (addr is not None and e.get("addr") != addr):
         return None
     if e.get("width") == "full":
+        if e.get("consistent") is False:
+            return "incoherent" if port in (e["port"], e.get("port_field")) else None
         return "full" if e["port"] == port else None
     return "low-byte" if e["port"] == (port & 0xff) else None
+
+
+def outcome_of(e):
+    """What the matched return says: 'failed', 'ok', 'in progress', 'unknown'
+    (no matched return) or 'contradictory' (errno and return value disagree)."""
+    if not e.get("ret_paired"):
+        return "unknown"
+    if e["errno"] == 36:
+        return "in progress"
+    if e["errno"] == 0 and e["ret"] is not None and e["ret"] >= 0:
+        return "ok"
+    if e["errno"] and e["ret"] is not None and e["ret"] < 0:
+        return "failed"
+    return "contradictory"
+
+
+def defects(e, op, family, state):
+    """Why a call that reached the destination cannot calibrate the control."""
+    found = []
+    if e["kind"].lower() != op:
+        found.append(f"operation {e['kind'].lower()} (expected {op})")
+    if e.get("fam") != family:
+        found.append(f"address family {e.get('fam')} (expected {family})")
+    if state == "incoherent":
+        found.append(f"contradictory port fields (port={e.get('port_field')}, raw bytes give {e['port']})")
+    if not e.get("ret_paired"):
+        found.append("no return matched by pid, thread and operation")
+    elif outcome_of(e) == "contradictory":
+        found.append(f"contradictory return (ret={e['ret']}, errno={e['errno']})")
+    return found
 
 
 def judge(key):
@@ -295,6 +353,7 @@ def judge(key):
     wname = key.split("/")[0]
     w = windows.get(wname)
     result = {"control": key, "expected": {"origin": origin, "relation": relation, "op": op,
+                                           "family": expected_family(addr) if op else None,
                                            "address": addr, "port": port, "outcome": outcome}}
     if w is None:
         result["verdict"] = "NOT RUN (no window)"
@@ -333,15 +392,22 @@ def judge(key):
     result["process_table"] = (sorted(f"ppid {pp} {comm}" for pp, comm in seen) if seen
                                else "not sampled (shorter-lived than the 0.2 s table)")
     result["process_table_agrees"] = None if not seen else any(pp == parent for pp, _ in seen)
+    # The origin's calls: those that reached the intended destination are all
+    # kept as evidence, with what (if anything) stops each from calibrating.
+    family = expected_family(addr)
     own = [e for e in events if e["kind"] in CALLS and e["pid"] == origin_pid and in_window(e["t"], w)]
-    full = [e for e in own if dest_state(e, addr, port) == "full"]
-    low = [e for e in own if dest_state(e, addr, port) == "low-byte"]
-    other_dest = [e for e in own if dest_state(e, addr, port) is None]
+    state = {id(e): dest_state(e, addr, port) for e in own}
+    reaching = [e for e in own if state[id(e)]]
+    result["observed_calls_to_destination"] = [
+        dict(call_text(e), match=state[id(e)], outcome=outcome_of(e),
+             defects=defects(e, op, family, state[id(e)])) if op else call_text(e)
+        for e in reaching]
+    sound = [e for e in reaching if op and not defects(e, op, family, state[id(e)])]
+    full = [e for e in sound if state[id(e)] == "full"]
+    low = [e for e in sound if state[id(e)] == "low-byte"]
     elsewhere = [e for e in events if e["kind"] in CALLS and e["pid"] != origin_pid
                  and in_window(e["t"], w) and port is not None and dest_state(e, addr, port)]
-    result["matched_calls"] = [call_text(e) for e in full]
-    result["low_byte_candidates"] = [call_text(e) for e in low]
-    result["calls_to_other_destinations"] = [call_text(e) for e in other_dest][:6]
+    result["calls_to_other_destinations"] = [call_text(e) for e in own if not state[id(e)]][:6]
     result["intended_destination_from_other_pids"] = [call_text(e) for e in elsewhere][:6]
     chosen = full[0] if len(full) == 1 else (low[0] if not full and len(low) == 1 else None)
     result["intended_call"] = call_text(chosen)
@@ -349,12 +415,17 @@ def judge(key):
     from_pid = [p for p in packets if origin_pid in p["pids"] and in_window(p["t"], w)]
     to_dest = [p for p in packets if in_window(p["t"], w) and p["dst"] and port is not None
                and p["dst"][1] == port and (addr is None or p["dst"][0] == addr)]
-    to_addr = [p for p in packets if in_window(p["t"], w) and addr and p["dst"] and p["dst"][0] == addr
-               and origin_pid in p["pids"]]
+    to_addr = [p for p in from_pid if addr and p["dst"] and p["dst"][0] == addr]
+    sent = [p for p in from_pid if p["dst"] and port is not None and p["dst"][1] == port
+            and (addr is None or p["dst"][0] == addr)]
     result["packets_from_origin"] = len(from_pid)
     result["packets_to_destination"] = len(to_dest)
     result["packets_from_origin_to_address"] = len(to_addr)
-    result["capture_loss"] = window_loss(wname)
+    loss = window_loss(wname)
+    result["capture_loss"] = loss
+    loss_text = ("capture loss NOT MEASURED for the window" if loss is None else
+                 f"capture dropped {loss['dropped']} of {loss['received'] + loss['dropped']}"
+                 if loss["dropped"] else f"capture dropped 0 of {loss['received']}")
     # The fallback: joined to the chosen call by thread id, else by the origin's exec names.
     names = [n.lower() for n in result["origin_exec_names"]] or [origin]
     fs = [r for r in fs_rows if in_window(r["t"], w) and (
@@ -369,6 +440,7 @@ def judge(key):
     printed = [int(p) for p in re.findall(r"\[(\d+)\] (?:tcp|mdns|udp|dns)", text)]
     result["printout"] = [l for l in text.splitlines() if l and not l.startswith("exit")][:3]
     result["printout_pid_agrees"] = (origin_pid in printed) if printed else None
+    result["failed_before_packet"] = False
     lineage_text = "lineage ok" if result["lineage_ok"] else "LINEAGE WRONG"
     if op is None:
         noisy = [e for e in events if e["pid"] == origin_pid and e["kind"] in CALLS + ("SOCKET",)]
@@ -379,29 +451,53 @@ def judge(key):
         return result
     if origin_pid is None:
         result["verdict"] = "NOT SEEN: no process with the expected lineage"
+    elif not result["lineage_ok"]:
+        result["verdict"] = f"CHECK: LINEAGE WRONG (pid {origin_pid}, parent {parent})"
     elif len(full) > 1:
-        result["verdict"] = f"AMBIGUOUS: {len(full)} calls match the full destination"
+        result["verdict"] = f"AMBIGUOUS: {len(full)} sound calls match the full destination"
     elif not full and len(low) > 1:
         result["verdict"] = (f"PARTIAL and AMBIGUOUS: {len(low)} low-byte candidates; the trace "
                              f"has no full port")
     elif chosen is None:
-        result["verdict"] = (f"NOT SEEN to the intended destination ({len(other_dest)} calls "
-                             f"elsewhere, {len(elsewhere)} from other pids)")
+        problems_seen = sorted({d for c in result["observed_calls_to_destination"] for d in c["defects"]})
+        result["verdict"] = (
+            "OBSERVED, NOT CALIBRATED: " + "; ".join(problems_seen) if reaching else
+            f"NOT SEEN to the intended destination ({len(result['calls_to_other_destinations'])} "
+            f"calls elsewhere, {len(elsewhere)} from other pids)")
     else:
-        failed = chosen["errno"] not in (None, 0, 36)
-        no_packet = not to_dest and not to_addr
-        result["failed_before_packet"] = failed and no_packet
-        what = f"{chosen['kind'].lower()} {chosen['addr'] or ''}:{chosen['port']} errno {chosen['errno']} ({ERRNO.get(chosen['errno'], '?')})"
-        if outcome == "connects":
-            tail = f"{len(from_pid)} packets"
-            good = chosen["errno"] in (0, 36) and bool(from_pid)
-        else:
-            tail = "failed before a packet" if result["failed_before_packet"] else f"{len(to_dest) + len(to_addr)} packets"
-            good = True
-        state = ("ATTRIBUTED" if chosen.get("width") == "full" and good and result["lineage_ok"]
-                 else "PARTIAL (port low byte only)" if chosen.get("width") == "low-byte"
-                 else "CHECK")
-        result["verdict"] = f"{state}: {what}; {tail}; {lineage_text}"
+        got = outcome_of(chosen)
+        what = (f"{op} {addr or chosen['addr']}:{chosen['port']} -> {got} "
+                f"(errno {chosen['errno']} {ERRNO.get(chosen['errno'], '?')})")
+
+        def no_packet_failure(label):
+            if to_dest or to_addr:
+                return (f"CHECK: {label}, but {len(to_dest) + len(to_addr)} packets to the "
+                        f"destination: {what}")
+            if loss is None or loss["dropped"]:
+                return f"FAILED, NO-PACKET UNVERIFIED ({loss_text}): {what}"
+            result["failed_before_packet"] = True
+            return f"ATTRIBUTED: {label} before a packet ({loss_text}): {what}"
+
+        if chosen.get("width") == "low-byte":
+            result["verdict"] = (f"PARTIAL (port low byte only): {what}; {len(to_dest) + len(to_addr)} "
+                                 f"packets to it, {loss_text}")
+        elif outcome == "connects":
+            result["verdict"] = (
+                f"ATTRIBUTED: connected, {len(from_pid)} packets from the pid: {what}"
+                if got in ("ok", "in progress") and from_pid else
+                f"CHECK: {got} but no packet from the pid ({loss_text}): {what}"
+                if got in ("ok", "in progress") else
+                f"OBSERVED, NOT CALIBRATED: expected a connection: {what}")
+        elif outcome == "fails":
+            result["verdict"] = (no_packet_failure("failed") if got == "failed" else
+                                 f"OBSERVED, NOT A FAILURE: {what}")
+        else:   # "fails or sends": a live send and a pre-packet failure are different results
+            result["verdict"] = (
+                no_packet_failure("failed (pre-packet failure)") if got == "failed" else
+                f"ATTRIBUTED: live send, {len(sent)} packets to the destination: {what}"
+                if got == "ok" and sent else
+                f"CHECK: send returned OK but no packet to the destination ({loss_text}): {what}"
+                if got == "ok" else f"OBSERVED, NOT CALIBRATED: {what}")
     if elsewhere:
         result["verdict"] += f"; intended destination also seen from pids {sorted({e['pid'] for e in elsewhere})}"
     return result
@@ -415,7 +511,10 @@ summary = {
     "sip": sip,
     "evidence_integrity": integrity,
     "observer": {"ready": observer_ready, "records": observer_lines, "port_width": widths,
-                 "port_inconsistent": inconsistent[:5], "stderr_lines": len(dtrace_err),
+                 "port_inconsistent": inconsistent[:5],
+                 "unmatched_returns": len(unpaired_returns),
+                 "unmatched_return_examples": unpaired_returns[:5],
+                 "stderr_lines": len(dtrace_err),
                  "drops": drops[:10], "probe_errors": len(probe_errors),
                  "probe_error_examples": probe_errors[:5]},
     "fallback": {"records_of_interest": len(fs_rows), "fields": fallback_fields},
@@ -435,7 +534,9 @@ interest = lineage_pids | {r.get("origin_pid_from_kernel") for r in results}
 
 out = ["# Observer calibration", "", f"Runner: {sip}",
        f"Syscall observer (DTrace): ready={observer_ready}, records={observer_lines}, port width "
-       f"{widths or '-'}, drop reports={len(drops)}, probe errors={len(probe_errors)}",
+       f"{widths or '-'}, drop reports={len(drops)}, probe errors={len(probe_errors)}, "
+       f"returns matching no call={len(unpaired_returns)}, contradictory port records="
+       f"{len(inconsistent)}",
        f"Evidence: analysed {analysed}, archived {archived}; earlier analysis records {prior}; "
        f"drain {drain or 'not recorded'}",
        f"Evidence problems: {problems or 'none'}",
