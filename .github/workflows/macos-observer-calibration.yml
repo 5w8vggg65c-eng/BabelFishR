@@ -1,0 +1,67 @@
+name: macOS observer calibration
+
+# Calibrates the network observers on a disposable GitHub-hosted Apple
+# Silicon runner with synthetic controls only: no installer, no BabelFishR,
+# nothing built, signed or published. Request one run by including
+# [calibrate macOS observer] in the tip commit (the packaging and packaged-app
+# workflows need their own tags, so they stay idle). SIP is left enabled.
+# See tools/observer-calibration/README.md. Actions are pinned to the same
+# full commit SHAs as the other workflows (packaging/SUPPLY_CHAIN.md).
+on:
+  push:
+    branches:
+      - claude/ui-preview-field-console
+
+permissions:
+  contents: read
+
+jobs:
+  calibrate:
+    if: contains(github.event.head_commit.message, '[calibrate macOS observer]')
+    name: Observer calibration (synthetic controls, Apple Silicon)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      EVIDENCE: ${{ github.workspace }}/observer-evidence
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Calibrate the observers
+        run: |
+          [[ "$(uname -m)" == arm64 ]] || { echo "::error::an Apple Silicon runner is required"; exit 1; }
+          tools/observer-calibration/run.sh all
+
+      # The outage restores itself (watchdog and its own restore); this is the
+      # last resort if the step above was cut short.
+      - name: Make sure the network interface is up
+        if: always()
+        run: |
+          iface="$(grep -m1 '^IFACE=' "$EVIDENCE/state.env" 2>/dev/null | cut -d= -f2)"
+          if [ -n "$iface" ] && ! ifconfig "$iface" | grep -q '<UP,'; then
+            sudo -n ifconfig "$iface" up; sudo -n ipconfig set "$iface" DHCP
+            echo "::warning::the interface was still down; restored"
+          fi
+          ifconfig "${iface:-en0}" | grep -E 'flags|inet ' || true
+
+      - name: Analyse
+        if: always()
+        run: |
+          python3 tools/observer-calibration/analyze.py "$EVIDENCE" "$RUNNER_TEMP/observer-raw" --annotate
+          for f in environment.txt dtrace-selftest.txt controls-signing.txt dtrace-stderr.txt fs_usage-stderr.txt tcpdump-stderr.txt; do
+            echo "::group::$f"; head -c 20000 "$EVIDENCE/$f" 2>/dev/null; echo; echo "::endgroup::"
+          done
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: observer-calibration-evidence
+          path: observer-evidence/
+          if-no-files-found: warn
+          retention-days: 30
