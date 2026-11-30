@@ -4,35 +4,38 @@ usage: python3 analyze.py EVIDENCE_DIR RAW_DIR [--annotate]
 
 For every control window (timeline.tsv "ctl-NAME-start" .. "ctl-NAME-end"):
 
-- the syscall observer (DTrace, dtrace.out): the expected process's records -
-  pid, parent pid and name as the kernel gave them, the operation, the
-  destination copied from the call's arguments, the return value and errno;
-- lineage: the control (bfrcal-ctl) is found by its own EXEC record in the
-  window, the child by an EXEC record whose parent is that control; an
-  unrelated origin must NOT have the control as its parent;
-- the process table (procs.log, every 0.2 s): the same pid -> parent pair,
-  recorded independently, when the process lived long enough to be sampled;
-- the packet capture: packets the capture attributes to that pid, and
-  packets to the intended destination (address and unique port), with the
-  capture's own loss counters for the window;
-- the fallback (fs_usage -f network): which of the same calls it recorded,
-  and which fields it can establish;
-- the control's own printout: a cross-check only (pid and error text).
+- origin, by lineage from the kernel's EXEC records: the control (bfrcal-ctl)
+  by its own exec in the window, a child as the process whose parent is that
+  control (followed by pid through a re-exec - the Python child re-executes
+  as "Python"), an unrelated origin as one whose parent is NOT the control;
+- the origin's calls (by pid, not by name) and their destinations: a match
+  needs the full 16-bit port, which only a trace with ph=/pl= fields has. A
+  trace without them (calibration run 1, 420fdd3) recorded only the port's
+  low byte: its records are low-byte candidates and the control is PARTIAL,
+  never a full match, even when exactly one low byte agrees. Two or more
+  matching calls are AMBIGUOUS; a call to another destination and the
+  intended destination reached from another pid are listed, not dropped;
+- the process table (0.2 s), the packet capture (from the origin, and to the
+  destination) with the capture's loss for the window, the fallback
+  (fs_usage -f network, joined to the matched call by thread id when it can
+  be), and the control's printout (a cross-check only);
+- the evidence itself: whether the archived dtrace.out is the one analysed
+  (lines and sha256 against RAW), the observer-drain record, any earlier
+  analysis's record count, and the runner's SIP state.
 
-Writes calibration.json, calibration.md, and the scoped extracts
-dtrace-of-interest.txt, fs_usage-of-interest.txt, packets-of-interest.txt,
-procs-of-interest.txt. --annotate prints the headline per control as GitHub
-notices.
+Writes calibration.json, calibration.md and the scoped extracts; --annotate
+prints the headline per control as GitHub notices.
 """
 
 from __future__ import annotations
 
-import collections
-import datetime as dt
+import hashlib
+import ipaddress
 import json
 import pathlib
 import re
 import sys
+import datetime as dt
 
 EVID = pathlib.Path(sys.argv[1])
 RAW = pathlib.Path(sys.argv[2])
@@ -41,22 +44,21 @@ ANNOTATE = "--annotate" in sys.argv[3:]
 ERRNO = {0: "OK", 36: "EINPROGRESS", 49: "EADDRNOTAVAIL", 50: "ENETDOWN",
          51: "ENETUNREACH", 60: "ETIMEDOUT", 61: "ECONNREFUSED", 64: "EHOSTDOWN",
          65: "EHOSTUNREACH"}
-ERRTEXT = {65: "No route to host", 51: "Network is unreachable", 50: "Network is down"}
 CONTROL_NAMES = ("bfrcal-ctl", "bfrcal-child", "bfrcal-other", "bfrcal-quiet",
                  "bfrcal-hard", "bfrcal-mark", "python")
+CALLS = ("CONNECT", "SENDTO", "SENDMSG", "CONNECTX")
 
-#: name -> (expected origin name, relation to bfrcal-ctl, operation, family,
-#:          address, port, expected outcome)
+#: control -> (origin name prefix, relation to bfrcal-ctl, operation, address, port, outcome)
 EXPECT = {
-    "positive-child": ("bfrcal-child", "child", "connect", 2, None, 80, "connects"),
-    "silent-child": ("bfrcal-quiet", "child", None, None, None, None, "no call"),
-    "ipv6-child": ("bfrcal-child", "child", "connect", 30, "2001:db8::1", 40002, "fails"),
-    "mcast": ("bfrcal-ctl", "self", "sendto", 2, "224.0.0.251", 5353, "fails or sends"),
-    "ipv6-hardened": ("bfrcal-hard", "child", "connect", 30, "2001:db8::1", 40006, "fails"),
-    "ipv6-python": ("python", "child", "connect", 30, "2001:db8::1", 40008, "fails"),
-    "outage-ipv4/child": ("bfrcal-child", "child", "connect", 2, "192.0.2.1", 40003, "fails"),
-    "outage-ipv4/unrelated": ("bfrcal-other", "not-child", "connect", 2, "192.0.2.1", 40005, "fails"),
-    "positive-after": ("bfrcal-child", "child", "connect", 2, None, 80, "connects"),
+    "positive-child": ("bfrcal-child", "child", "connect", None, 80, "connects"),
+    "silent-child": ("bfrcal-quiet", "child", None, None, None, "no call"),
+    "ipv6-child": ("bfrcal-child", "child", "connect", "2001:db8::1", 40002, "fails"),
+    "mcast": ("bfrcal-ctl", "self", "sendto", "224.0.0.251", 5353, "fails or sends"),
+    "ipv6-hardened": ("bfrcal-hard", "child", "connect", "2001:db8::1", 40006, "fails"),
+    "ipv6-python": ("python", "child", "connect", "2001:db8::1", 40008, "fails"),
+    "outage-ipv4/child": ("bfrcal-child", "child", "connect", "192.0.2.1", 40003, "fails"),
+    "outage-ipv4/unrelated": ("bfrcal-other", "not-child", "connect", "192.0.2.1", 40005, "fails"),
+    "positive-after": ("bfrcal-child", "child", "connect", None, 80, "connects"),
 }
 OUTPUT = {"outage-ipv4/child": "control-outage-ipv4-child.txt",
           "outage-ipv4/unrelated": "control-outage-unrelated.txt"}
@@ -76,13 +78,16 @@ def utc(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%H:%M:%S.%f") + "Z"
 
 
-def norm6(text):
-    """Compact an IPv6 address printed as eight groups of four hex digits."""
-    try:
-        import ipaddress
-        return str(ipaddress.IPv6Address(text))
-    except ValueError:
-        return text
+def is_control(name):
+    return name.lower().startswith(CONTROL_NAMES)
+
+
+def file_facts(path):
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    return {"lines": sum(1 for l in data.splitlines() if l.strip()),
+            "sha256": hashlib.sha256(data).hexdigest()}
 
 
 # --- the run's own record ------------------------------------------------------
@@ -101,11 +106,34 @@ for t, label in marks:
         end = next((t2 for t2, l2 in marks if t2 >= t and l2 == f"ctl-{found.group(1)}-end"),
                    None)
         windows[found.group(1)] = (t, end if end is not None else t + 30)
+sip = next((l.strip() for l in lines(EVID / "environment.txt")
+            if "System Integrity Protection status" in l), "SIP state not recorded")
+
+# --- the evidence itself: archived vs analysed --------------------------------------
+prior = None
+try:
+    prior = json.loads((EVID / "calibration.json").read_text())["observer"]["records"]
+except (FileNotFoundError, KeyError, ValueError, TypeError):
+    pass
+analysed, archived = file_facts(RAW / "dtrace.out"), file_facts(EVID / "dtrace.out")
+drain = [l.strip() for l in lines(EVID / "observer-drain.txt") if l.strip()]
+integrity = {"analysed": analysed, "archived": archived, "drain_record": drain or None,
+             "earlier_analysis_records": prior}
+problems = []
+if analysed and archived and analysed != archived:
+    problems.append(f"archived dtrace.out ({archived['lines']} lines) differs from the one "
+                    f"analysed ({analysed['lines']} lines)")
+if prior is not None and analysed and prior != analysed["lines"]:
+    problems.append(f"an earlier analysis counted {prior} observer records; this dtrace.out has "
+                    f"{analysed['lines']}: the archived trace is PARTIAL")
+if not drain:
+    problems.append("no observer-drain record: whether the observers had flushed before the "
+                    "copy is unknown")
+problems += [l for l in drain if "PARTIAL" in l]
+integrity["problems"] = problems
 
 # --- the syscall observer -----------------------------------------------------------
-events = []
-pending = {}                     # tid -> the call awaiting its RET
-lineage = {}                     # pid -> (ppid, name, t) from EXEC
+events, pending, execs = [], {}, {}
 observer_lines = 0
 for raw in lines(RAW / "dtrace.out"):
     parts = raw.split()
@@ -116,21 +144,32 @@ for raw in lines(RAW / "dtrace.out"):
     observer_lines += 1
     try:
         t = int(fields.get("t", "0")) / 1e9
+        pid = int(fields.get("pid", "-1"))
     except ValueError:
         continue
     if kind == "EXEC":
-        lineage.setdefault(int(fields["pid"]), (int(fields["ppid"]), fields.get("name", ""), t))
-        events.append({"kind": kind, "t": t, "pid": int(fields["pid"]), "ppid": int(fields["ppid"]),
-                       "name": fields.get("name", ""), "line": raw.strip()})
-    elif kind in ("CONNECT", "SENDTO", "SENDMSG", "CONNECTX", "SOCKET", "OTHER"):
-        event = {"kind": kind, "t": t, "pid": int(fields["pid"]), "ppid": int(fields["ppid"]),
+        event = {"kind": kind, "t": t, "pid": pid, "ppid": int(fields["ppid"]),
+                 "name": fields.get("name", ""), "line": raw.strip()}
+        execs.setdefault(pid, []).append(event)
+        events.append(event)
+    elif kind in CALLS + ("SOCKET", "OTHER"):
+        event = {"kind": kind, "t": t, "pid": pid, "ppid": int(fields.get("ppid", "-1")),
                  "tid": fields.get("tid"), "name": fields.get("name", ""),
                  "fam": int(fields["fam"]) if "fam" in fields else (
                      int(fields["domain"]) if "domain" in fields else None),
-                 "port": int(fields["port"]) if "port" in fields else None,
                  "addr": fields.get("addr"), "errno": None, "ret": None, "line": raw.strip()}
+        if "port" in fields:
+            if "ph" in fields and "pl" in fields:
+                full = int(fields["ph"]) * 256 + int(fields["pl"])
+                event.update(port=full, width="full",
+                             consistent=(full == int(fields["port"])))
+            else:
+                event.update(port=int(fields["port"]) & 0xff, width="low-byte", consistent=None)
         if event["addr"] and ":" in event["addr"]:
-            event["addr"] = norm6(event["addr"])
+            try:
+                event["addr"] = str(ipaddress.IPv6Address(event["addr"]))
+            except ValueError:
+                pass
         if kind == "SOCKET":
             event["ret"], event["errno"] = int(fields.get("ret", "0")), int(fields.get("errno", "0"))
         elif kind != "OTHER":
@@ -140,15 +179,16 @@ for raw in lines(RAW / "dtrace.out"):
         event = pending.pop(fields.get("tid"), None)
         if event is not None:
             event["ret"], event["errno"] = int(fields.get("ret", "0")), int(fields.get("errno", "0"))
-            event["ret_t"] = t
             event["line"] += " | " + raw.strip()
 observer_ready = any(l.startswith("READY") for l in lines(RAW / "dtrace.out"))
 dtrace_err = [l.rstrip("\n") for l in lines(RAW / "dtrace.err")]
 drops = [l for l in dtrace_err if "drop" in l.lower()]
 probe_errors = [l for l in dtrace_err if "error on enabled probe" in l]
+widths = sorted({e["width"] for e in events if "width" in e})
+inconsistent = [e["line"] for e in events if e.get("consistent") is False]
 
 # --- the process table (independent pid -> parent) ------------------------------------
-table = {}                       # pid -> set of (ppid, comm)
+table = {}
 for raw in lines(RAW / "procs.log"):
     parts = raw.split(None, 3)
     if len(parts) == 4 and parts[1].isdigit() and parts[2].isdigit():
@@ -160,21 +200,18 @@ EPROC = re.compile(r"\beproc ([^:,()]+):(\d+)")
 FLOW = re.compile(r"\bIP6? (\S+)\.(\d+) > (\S+?)\.(\d+):")
 packets = []
 for raw in lines(RAW / "packets.txt"):
-    head = raw.split(" ", 1)[0]
     try:
-        t = float(head)
+        t = float(raw.split(" ", 1)[0])
     except ValueError:
         continue
     proc, eproc, flow = PROC.search(raw), EPROC.search(raw), FLOW.search(raw)
     names = [m.group(1) for m in (proc, eproc) if m]
-    pids = [int(m.group(2)) for m in (proc, eproc) if m]
-    interesting = any(n.startswith(CONTROL_NAMES) for n in names) or any(
-        a in raw for a in ("2001:db8::1", "224.0.0.251", "192.0.2.1."))
-    if not interesting:
+    if not (any(is_control(n) for n in names) or any(
+            a in raw for a in ("2001:db8::1", "224.0.0.251", "192.0.2.1."))):
         continue
-    packets.append({"t": t, "names": names, "pids": pids, "line": raw.rstrip("\n"),
-                    "dst": (flow.group(3), int(flow.group(4))) if flow else None,
-                    "src": (flow.group(1), int(flow.group(2))) if flow else None})
+    packets.append({"t": t, "pids": [int(m.group(2)) for m in (proc, eproc) if m],
+                    "line": raw.rstrip("\n"),
+                    "dst": (flow.group(3), int(flow.group(4))) if flow else None})
 (EVID / "packets-of-interest.txt").write_text("".join(p["line"] + "\n" for p in packets),
                                               encoding="utf-8")
 
@@ -209,183 +246,205 @@ def window_loss(name):
 
 # --- the fallback: fs_usage -f network ----------------------------------------------------
 FS = re.compile(r"^(\d\d:\d\d:\d\d\.\d+)\s+(\S+)\s+(.*?)\s+(\S+)\.(\d+)\s*$")
-fs_rows = []
-for raw in lines(RAW / "fs_usage.out"):
-    found = FS.match(raw.rstrip("\n"))
-    if not found or not found.group(4).startswith(CONTROL_NAMES):
-        continue
-    errno = re.search(r"\[\s*(\d+)\]", found.group(3))
-    fd = re.search(r"\bF=(\d+)", found.group(3))
-    fs_rows.append({"tod": found.group(1), "call": found.group(2), "name": found.group(4),
-                    "thread": found.group(5), "errno": int(errno.group(1)) if errno else 0,
-                    "fd": fd.group(1) if fd else None, "line": raw.rstrip("\n")})
-(EVID / "fs_usage-of-interest.txt").write_text("".join(r["line"] + "\n" for r in fs_rows),
-                                              encoding="utf-8")
-# fs_usage prints the local time of day: the runner's offset is in environment.txt.
 offset = next((re.search(r"timezone: ([+-])(\d\d)(\d\d)", l) for l in lines(EVID / "environment.txt")
                if l.startswith("timezone: ")), None)
 zone = (dt.timezone(dt.timedelta(hours=int(offset.group(2)), minutes=int(offset.group(3)))
-                    * (1 if offset.group(1) == "+" else -1))
-        if offset else dt.timezone.utc)
+                    * (1 if offset.group(1) == "+" else -1)) if offset else dt.timezone.utc)
 day = dt.datetime.fromtimestamp(marks[0][0], zone).date() if marks else None
-
-
-def fs_time(tod):
-    if day is None:
-        return None
-    clock = dt.datetime.strptime(tod, "%H:%M:%S.%f").time()
-    return dt.datetime.combine(day, clock, zone).timestamp()
+fs_source = RAW / "fs_usage.out"
+fs_rows = []
+for raw in lines(fs_source):
+    found = FS.match(raw.rstrip("\n"))
+    if not found or not is_control(found.group(4)):
+        continue
+    errno = re.search(r"\[\s*(\d+)\]", found.group(3))
+    tod = dt.datetime.strptime(found.group(1), "%H:%M:%S.%f").time()
+    fs_rows.append({"t": dt.datetime.combine(day, tod, zone).timestamp() if day else None,
+                    "call": found.group(2), "name": found.group(4), "thread": found.group(5),
+                    "errno": int(errno.group(1)) if errno else 0, "line": raw.rstrip("\n")})
+(EVID / "fs_usage-of-interest.txt").write_text("".join(r["line"] + "\n" for r in fs_rows),
+                                              encoding="utf-8")
 
 
 # --- per control ---------------------------------------------------------------------------
 def in_window(t, w):
-    return w[0] <= t <= w[1] + 0.5
+    return t is not None and w[0] <= t <= w[1] + 0.5
+
+
+def call_text(e):
+    if e is None:
+        return None
+    dest = f"{e['addr']}:{e['port']}" if e.get("addr") else None
+    return {"t": utc(e["t"]), "pid": e["pid"], "ppid": e["ppid"], "tid": e["tid"],
+            "name": e["name"], "op": e["kind"].lower(), "dest": dest, "port_width": e.get("width"),
+            "family": e["fam"], "ret": e["ret"], "errno": e["errno"],
+            "errno_name": ERRNO.get(e["errno"], str(e["errno"])) if e["errno"] is not None else None}
+
+
+def dest_state(e, addr, port):
+    """'full' (exact), 'low-byte' (partial candidate) or None (another destination)."""
+    if port is None or e.get("port") is None or (addr is not None and e.get("addr") != addr):
+        return None
+    if e.get("width") == "full":
+        return "full" if e["port"] == port else None
+    return "low-byte" if e["port"] == (port & 0xff) else None
 
 
 def judge(key):
-    origin, relation, op, fam, addr, port, outcome = EXPECT[key]
+    origin, relation, op, addr, port, outcome = EXPECT[key]
     wname = key.split("/")[0]
     w = windows.get(wname)
     result = {"control": key, "expected": {"origin": origin, "relation": relation, "op": op,
-                                           "family": fam, "address": addr, "port": port,
-                                           "outcome": outcome}}
+                                           "address": addr, "port": port, "outcome": outcome}}
     if w is None:
         result["verdict"] = "NOT RUN (no window)"
         return result
     result["window"] = [utc(w[0]), utc(w[1])]
-    ctl_exec = [e for e in events if e["kind"] == "EXEC" and e["name"] == "bfrcal-ctl"
-                and in_window(e["t"], w)]
-    ctl_pid = ctl_exec[0]["pid"] if ctl_exec else None
-    result["control_pid_from_kernel"] = ctl_pid
-    # The origin: by name (python shows as its interpreter's name), from the kernel.
-    candidates = [e for e in events if e["kind"] == "EXEC" and in_window(e["t"], w)
-                  and e["name"].startswith(origin)]
+    win_execs = [e for e in events if e["kind"] == "EXEC" and in_window(e["t"], w)]
+    ctls = sorted({e["pid"] for e in win_execs if e["name"] == "bfrcal-ctl"})
+    ctl = ctls[0] if ctls else None
+    result["control_pid_from_kernel"] = ctl
+    # Origin by lineage: every exec name a pid had (a re-exec keeps the pid).
+    names_of = {pid: [e["name"] for e in execs.get(pid, [])] for pid in {e["pid"] for e in win_execs}}
+    named = {pid for pid, names in names_of.items()
+             if any(n.lower().startswith(origin) for n in names)}
+    first_parent = {pid: execs[pid][0]["ppid"] for pid in names_of}
     if relation == "self":
-        candidates = ctl_exec
-    calls = [e for e in events if e["kind"] in ("CONNECT", "SENDTO", "SENDMSG", "CONNECTX")
-             and in_window(e["t"], w) and e["name"].startswith(origin)
-             and (port is None or e["port"] == port)]
-    origin_pid = calls[0]["pid"] if calls else (candidates[0]["pid"] if candidates else None)
-    result["origin_pid_from_kernel"] = origin_pid
-    exec_row = next((e for e in events if e["kind"] == "EXEC" and e["pid"] == origin_pid), None)
-    parent = exec_row["ppid"] if exec_row else (calls[0]["ppid"] if calls else None)
-    result["origin_parent_from_kernel"] = parent
-    if relation == "child":
-        result["lineage_ok"] = bool(ctl_pid and parent == ctl_pid)
-    elif relation == "not-child":
-        result["lineage_ok"] = bool(parent is not None and parent != ctl_pid
-                                    and lineage.get(parent, (0, ""))[1] != "bfrcal-ctl")
-        result["origin_parent_name"] = lineage.get(parent, (0, "?"))[1]
+        origins = [ctl] if ctl is not None else []
+    elif relation == "child":
+        origins = sorted(pid for pid in named if first_parent.get(pid) in ctls)
     else:
-        result["lineage_ok"] = origin_pid == ctl_pid and ctl_pid is not None
+        origins = sorted(pid for pid in named if first_parent.get(pid) not in ctls)
+    result["origin_candidates"] = origins
+    origin_pid = origins[0] if len(origins) == 1 else None
+    if len(origins) > 1:
+        result["verdict"] = f"AMBIGUOUS: {len(origins)} processes fit the origin {origins}"
+        return result
+    result["origin_pid_from_kernel"] = origin_pid
+    result["origin_exec_names"] = names_of.get(origin_pid, [])
+    parent = first_parent.get(origin_pid) if origin_pid is not None else None
+    result["origin_parent_from_kernel"] = parent
+    if relation == "child" and parent in ctls:
+        result["control_pid_from_kernel"] = parent
+    result["lineage_ok"] = origin_pid is not None and (
+        origin_pid == ctl if relation == "self" else
+        parent in ctls if relation == "child" else parent not in ctls)
     seen = table.get(origin_pid, set()) if origin_pid else set()
-    result["process_table"] = (sorted(f"ppid {pp} {comm}" for pp, comm in seen)
-                               if seen else "not sampled (process shorter-lived than 0.2 s?)")
-    result["process_table_agrees"] = (None if not seen else any(pp == parent for pp, _ in seen))
-    own_calls = [e for e in events if e["pid"] == origin_pid and e["kind"] != "EXEC"] \
-        if origin_pid else []
-    result["syscall_records"] = [{"t": utc(e["t"]), "kind": e["kind"], "family": e["fam"],
-                                  "dest": f"{e['addr']}:{e['port']}" if e.get("addr") else None,
-                                  "ret": e["ret"], "errno": e["errno"],
-                                  "errno_name": ERRNO.get(e["errno"], str(e["errno"]))
-                                  if e["errno"] is not None else None}
-                                 for e in own_calls][:8]
-    target = [e for e in calls if (addr is None or e["addr"] == addr)]
-    result["intended_call"] = (
-        {"t": utc(target[0]["t"]), "pid": target[0]["pid"], "ppid": target[0]["ppid"],
-         "name": target[0]["name"], "op": target[0]["kind"].lower(),
-         "dest": f"{target[0]['addr']}:{target[0]['port']}", "family": target[0]["fam"],
-         "ret": target[0]["ret"], "errno": target[0]["errno"],
-         "errno_name": ERRNO.get(target[0]["errno"], str(target[0]["errno"]))
-         if target[0]["errno"] is not None else None} if target else None)
-    # Packets: from the origin's pid in the window, and to the intended destination port.
+    result["process_table"] = (sorted(f"ppid {pp} {comm}" for pp, comm in seen) if seen
+                               else "not sampled (shorter-lived than the 0.2 s table)")
+    result["process_table_agrees"] = None if not seen else any(pp == parent for pp, _ in seen)
+    own = [e for e in events if e["kind"] in CALLS and e["pid"] == origin_pid and in_window(e["t"], w)]
+    full = [e for e in own if dest_state(e, addr, port) == "full"]
+    low = [e for e in own if dest_state(e, addr, port) == "low-byte"]
+    other_dest = [e for e in own if dest_state(e, addr, port) is None]
+    elsewhere = [e for e in events if e["kind"] in CALLS and e["pid"] != origin_pid
+                 and in_window(e["t"], w) and port is not None and dest_state(e, addr, port)]
+    result["matched_calls"] = [call_text(e) for e in full]
+    result["low_byte_candidates"] = [call_text(e) for e in low]
+    result["calls_to_other_destinations"] = [call_text(e) for e in other_dest][:6]
+    result["intended_destination_from_other_pids"] = [call_text(e) for e in elsewhere][:6]
+    chosen = full[0] if len(full) == 1 else (low[0] if not full and len(low) == 1 else None)
+    result["intended_call"] = call_text(chosen)
+    # Packets: from the origin, and to the intended destination (by port only when known in full).
     from_pid = [p for p in packets if origin_pid in p["pids"] and in_window(p["t"], w)]
     to_dest = [p for p in packets if in_window(p["t"], w) and p["dst"] and port is not None
                and p["dst"][1] == port and (addr is None or p["dst"][0] == addr)]
+    to_addr = [p for p in packets if in_window(p["t"], w) and addr and p["dst"] and p["dst"][0] == addr
+               and origin_pid in p["pids"]]
     result["packets_from_origin"] = len(from_pid)
     result["packets_to_destination"] = len(to_dest)
-    result["packet_examples"] = [p["line"][:200] for p in (from_pid or to_dest)][:3]
+    result["packets_from_origin_to_address"] = len(to_addr)
     result["capture_loss"] = window_loss(wname)
-    # The fallback.
-    fs = [r for r in fs_rows if r["name"].startswith(origin[:15])
-          and (lambda ft: ft is not None and in_window(ft, w))(fs_time(r["tod"]))]
-    result["fallback_records"] = [f"{r['tod']} {r['call']} F={r['fd']} errno={r['errno']} "
-                                  f"{r['name']}.{r['thread']}" for r in fs][:6]
-    # The printout, as a cross-check only.
+    # The fallback: joined to the chosen call by thread id, else by the origin's exec names.
+    names = [n.lower() for n in result["origin_exec_names"]] or [origin]
+    fs = [r for r in fs_rows if in_window(r["t"], w) and (
+        (chosen is not None and r["thread"] == str(chosen["tid"]))
+        or any(r["name"].lower().startswith(n[:15]) for n in names))]
+    result["fallback_join"] = ("thread id" if chosen is not None and any(
+        r["thread"] == str(chosen["tid"]) for r in fs) else "name only" if fs else "none")
+    result["fallback_records"] = [f"{r['call']} errno={r['errno']} {r['name']}.{r['thread']}"
+                                  for r in fs][:6]
     out_path = EVID / OUTPUT.get(key, f"control-{wname}.txt")
     text = out_path.read_text(errors="replace") if out_path.exists() else ""
     printed = [int(p) for p in re.findall(r"\[(\d+)\] (?:tcp|mdns|udp|dns)", text)]
     result["printout"] = [l for l in text.splitlines() if l and not l.startswith("exit")][:3]
     result["printout_pid_agrees"] = (origin_pid in printed) if printed else None
-    # Verdict.
-    call = result["intended_call"]
+    lineage_text = "lineage ok" if result["lineage_ok"] else "LINEAGE WRONG"
     if op is None:
-        noisy = [e for e in own_calls if e["kind"] in ("CONNECT", "SENDTO", "SENDMSG",
-                                                       "CONNECTX", "SOCKET")]
-        result["verdict"] = ("ATTRIBUTED: no network call by the silent child"
-                             if origin_pid and not noisy and result["lineage_ok"] and not from_pid
+        noisy = [e for e in events if e["pid"] == origin_pid and e["kind"] in CALLS + ("SOCKET",)]
+        ok = origin_pid is not None and not noisy and result["lineage_ok"] and not from_pid
+        result["verdict"] = ("ATTRIBUTED: no network call by the silent child; " + lineage_text if ok
                              else f"CHECK: silent child pid={origin_pid} calls={len(noisy)} "
-                                  f"packets={len(from_pid)} lineage_ok={result['lineage_ok']}")
-    elif call is None:
-        result["verdict"] = "NOT SEEN by the syscall observer"
+                                  f"packets={len(from_pid)}; {lineage_text}")
+        return result
+    if origin_pid is None:
+        result["verdict"] = "NOT SEEN: no process with the expected lineage"
+    elif len(full) > 1:
+        result["verdict"] = f"AMBIGUOUS: {len(full)} calls match the full destination"
+    elif not full and len(low) > 1:
+        result["verdict"] = (f"PARTIAL and AMBIGUOUS: {len(low)} low-byte candidates; the trace "
+                             f"has no full port")
+    elif chosen is None:
+        result["verdict"] = (f"NOT SEEN to the intended destination ({len(other_dest)} calls "
+                             f"elsewhere, {len(elsewhere)} from other pids)")
     else:
-        immediate_failure = call["errno"] not in (None, 0, 36)
-        result["failed_before_packet"] = (immediate_failure and not to_dest
-                                          and not [p for p in from_pid if p["dst"]
-                                                   and p["dst"][1] == port])
-        what = (f"{call['op']} {call['dest']} errno {call['errno']} ({call['errno_name']})")
-        lineage_text = "lineage ok" if result["lineage_ok"] else "LINEAGE WRONG"
+        failed = chosen["errno"] not in (None, 0, 36)
+        no_packet = not to_dest and not to_addr
+        result["failed_before_packet"] = failed and no_packet
+        what = f"{chosen['kind'].lower()} {chosen['addr'] or ''}:{chosen['port']} errno {chosen['errno']} ({ERRNO.get(chosen['errno'], '?')})"
         if outcome == "connects":
-            ok = call["errno"] in (0, 36) and from_pid
-            result["verdict"] = (f"{'ATTRIBUTED' if ok and result['lineage_ok'] else 'CHECK'}: "
-                                 f"{what}; {len(from_pid)} packets; {lineage_text}")
+            tail = f"{len(from_pid)} packets"
+            good = chosen["errno"] in (0, 36) and bool(from_pid)
         else:
-            result["verdict"] = (f"{'ATTRIBUTED' if result['lineage_ok'] else 'CHECK'}: {what}; "
-                                 f"{'failed before a packet' if result['failed_before_packet'] else f'{len(to_dest)} packets to it'}; "
-                                 f"{lineage_text}")
+            tail = "failed before a packet" if result["failed_before_packet"] else f"{len(to_dest) + len(to_addr)} packets"
+            good = True
+        state = ("ATTRIBUTED" if chosen.get("width") == "full" and good and result["lineage_ok"]
+                 else "PARTIAL (port low byte only)" if chosen.get("width") == "low-byte"
+                 else "CHECK")
+        result["verdict"] = f"{state}: {what}; {tail}; {lineage_text}"
+    if elsewhere:
+        result["verdict"] += f"; intended destination also seen from pids {sorted({e['pid'] for e in elsewhere})}"
     return result
 
 
 results = [judge(key) for key in EXPECT]
 fallback_fields = ("time of day (microseconds), call name, file descriptor, errno, process "
-                   "name and thread id; no pid, no parent, no destination address or port")
+                   "name and thread id (joins DTrace's tid); socket family only for AF_INET "
+                   "(AF_INET6 shows as UNKNOWN); no pid, no parent, no destination")
 summary = {
-    "observer": {"ready": observer_ready, "records": observer_lines,
-                 "stderr_lines": len(dtrace_err), "drops": drops[:10],
-                 "probe_errors": len(probe_errors), "probe_error_examples": probe_errors[:5]},
+    "sip": sip,
+    "evidence_integrity": integrity,
+    "observer": {"ready": observer_ready, "records": observer_lines, "port_width": widths,
+                 "port_inconsistent": inconsistent[:5], "stderr_lines": len(dtrace_err),
+                 "drops": drops[:10], "probe_errors": len(probe_errors),
+                 "probe_error_examples": probe_errors[:5]},
     "fallback": {"records_of_interest": len(fs_rows), "fields": fallback_fields},
-    "capture": {"snapshots": snapshots,
-                "answered": sum(1 for s in snapshots if "dropped" in s)},
+    "capture": {"snapshots": snapshots, "answered": sum(1 for s in snapshots if "dropped" in s)},
     "controls": results,
 }
 (EVID / "calibration.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+lineage_pids = {r.get("control_pid_from_kernel") for r in results}
 (EVID / "dtrace-of-interest.txt").write_text(
-    "".join(e["line"] + "\n" for e in events if e["name"].startswith(CONTROL_NAMES)
-            or e.get("ppid") in {r.get("control_pid_from_kernel") for r in results}),
+    "".join(e["line"] + "\n" for e in events if is_control(e["name"]) or e.get("ppid") in lineage_pids),
     encoding="utf-8")
-interest_pids = {r.get("origin_pid_from_kernel") for r in results} | \
-    {r.get("control_pid_from_kernel") for r in results}
+interest = lineage_pids | {r.get("origin_pid_from_kernel") for r in results}
 (EVID / "procs-of-interest.txt").write_text(
     "".join(l for l in lines(RAW / "procs.log")
-            if len(l.split()) > 2 and l.split()[1].isdigit() and int(l.split()[1]) in interest_pids),
+            if len(l.split()) > 2 and l.split()[1].isdigit() and int(l.split()[1]) in interest),
     encoding="utf-8")
 
-out = ["# Observer calibration", "",
-       f"Syscall observer (DTrace): ready={observer_ready}, records={observer_lines}, "
-       f"stderr lines={len(dtrace_err)}, drop reports={len(drops)}, probe errors={len(probe_errors)}",
+out = ["# Observer calibration", "", f"Runner: {sip}",
+       f"Syscall observer (DTrace): ready={observer_ready}, records={observer_lines}, port width "
+       f"{widths or '-'}, drop reports={len(drops)}, probe errors={len(probe_errors)}",
+       f"Evidence: analysed {analysed}, archived {archived}; earlier analysis records {prior}; "
+       f"drain {drain or 'not recorded'}",
+       f"Evidence problems: {problems or 'none'}",
        f"Fallback (fs_usage -f network): {len(fs_rows)} records of control processes; fields: "
        f"{fallback_fields}",
        f"Capture counters answered: {summary['capture']['answered']} of {len(snapshots)}", ""]
 for r in results:
     out.append(f"## {r['control']}")
-    for key in ("expected", "window", "verdict", "intended_call", "control_pid_from_kernel",
-                "origin_pid_from_kernel", "origin_parent_from_kernel", "origin_parent_name",
-                "lineage_ok", "process_table", "process_table_agrees", "failed_before_packet",
-                "packets_from_origin", "packets_to_destination", "capture_loss",
-                "syscall_records", "fallback_records", "printout", "printout_pid_agrees",
-                "packet_examples"):
-        if key in r:
-            out.append(f"- {key}: {r[key]}")
+    out += [f"- {k}: {v}" for k, v in r.items() if k != "control"]
     out.append("")
 (EVID / "calibration.md").write_text("\n".join(out) + "\n", encoding="utf-8")
 print("\n".join(out))
@@ -393,13 +452,14 @@ print("\n".join(out))
 if ANNOTATE:
     def notice(title, text):
         print(f"::notice title={title}::{text.replace('%', ' pct').replace(chr(10), ' ')}")
-    notice("Observer", f"dtrace ready={observer_ready} records={observer_lines} drops={len(drops)} "
-                       f"probe errors={len(probe_errors)}; fallback records={len(fs_rows)}; "
-                       f"capture counters answered {summary['capture']['answered']}/{len(snapshots)}")
+    notice("Observer", f"{sip}; dtrace ready={observer_ready} records={observer_lines} port width "
+                       f"{widths} drops={len(drops)} probe errors={len(probe_errors)}; evidence "
+                       f"problems {problems or 'none'}; fallback records={len(fs_rows)}; capture "
+                       f"answered {summary['capture']['answered']}/{len(snapshots)}")
     for r in results:
         call = r.get("intended_call") or {}
         notice(r["control"].replace("/", " "),
                f"{r.get('verdict')} | pid {r.get('origin_pid_from_kernel')} parent "
                f"{r.get('origin_parent_from_kernel')} (ctl {r.get('control_pid_from_kernel')}) "
                f"table {r.get('process_table_agrees')} | loss {r.get('capture_loss')} | "
-               f"fallback {len(r.get('fallback_records', []))} | t {call.get('t', '-')}")
+               f"fallback {r.get('fallback_join')} | t {call.get('t', '-')}")

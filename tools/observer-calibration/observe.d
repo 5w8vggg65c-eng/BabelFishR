@@ -13,6 +13,12 @@
  * Every field comes from the kernel at the call: pid, ppid, tid and the
  * executable name, the destination copied from the caller's own arguments,
  * and the call's errno. Nothing is taken from the process's output.
+ *
+ * port= is the full 16-bit port; ph= and pl= are its two raw bytes (network
+ * order), kept for an independent check. Calibration run 1 (420fdd3)
+ * shifted the high byte as a uint8_t, which D does not widen, so its port=
+ * holds only the low byte and it has no ph/pl: analyze.py treats such a
+ * trace as low-byte-only (partial), never as a full port.
  * Times are walltimestamp (nanoseconds since the epoch). run.sh starts this
  * with -Z, so a probe this kernel lacks is skipped rather than fatal.
  */
@@ -62,9 +68,9 @@ syscall::connect:entry, syscall::connect_nocancel:entry
 /arg1 != 0 && arg2 == 16/
 {
 	this->b = (uint8_t *)copyin(arg1, 16);
-	printf("CONNECT t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d addr=%d.%d.%d.%d\n",
+	printf("CONNECT t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d ph=%d pl=%d addr=%d.%d.%d.%d\n",
 	    walltimestamp, pid, ppid, tid, execname, (int)arg0, this->b[1],
-	    (this->b[2] << 8) | this->b[3],
+	    ((int)this->b[2] << 8) | (int)this->b[3], this->b[2], this->b[3],
 	    this->b[4], this->b[5], this->b[6], this->b[7]);
 	self->cn = 1;
 }
@@ -73,9 +79,9 @@ syscall::connect:entry, syscall::connect_nocancel:entry
 /arg1 != 0 && arg2 == 28/
 {
 	this->b = (uint8_t *)copyin(arg1, 28);
-	printf("CONNECT t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d addr=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x\n",
+	printf("CONNECT t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d ph=%d pl=%d addr=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x\n",
 	    walltimestamp, pid, ppid, tid, execname, (int)arg0, this->b[1],
-	    (this->b[2] << 8) | this->b[3],
+	    ((int)this->b[2] << 8) | (int)this->b[3], this->b[2], this->b[3],
 	    this->b[8], this->b[9], this->b[10], this->b[11],
 	    this->b[12], this->b[13], this->b[14], this->b[15],
 	    this->b[16], this->b[17], this->b[18], this->b[19],
@@ -120,9 +126,9 @@ syscall::sendto:entry, syscall::sendto_nocancel:entry
 /arg4 != 0 && arg5 == 16/
 {
 	this->b = (uint8_t *)copyin(arg4, 16);
-	printf("SENDTO t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d addr=%d.%d.%d.%d bytes=%d\n",
+	printf("SENDTO t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d ph=%d pl=%d addr=%d.%d.%d.%d bytes=%d\n",
 	    walltimestamp, pid, ppid, tid, execname, (int)arg0, this->b[1],
-	    (this->b[2] << 8) | this->b[3],
+	    ((int)this->b[2] << 8) | (int)this->b[3], this->b[2], this->b[3],
 	    this->b[4], this->b[5], this->b[6], this->b[7], (int)arg2);
 	self->sd = 1;
 }
@@ -131,9 +137,9 @@ syscall::sendto:entry, syscall::sendto_nocancel:entry
 /arg4 != 0 && arg5 == 28/
 {
 	this->b = (uint8_t *)copyin(arg4, 28);
-	printf("SENDTO t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d addr=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x bytes=%d\n",
+	printf("SENDTO t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d ph=%d pl=%d addr=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x bytes=%d\n",
 	    walltimestamp, pid, ppid, tid, execname, (int)arg0, this->b[1],
-	    (this->b[2] << 8) | this->b[3],
+	    ((int)this->b[2] << 8) | (int)this->b[3], this->b[2], this->b[3],
 	    this->b[8], this->b[9], this->b[10], this->b[11],
 	    this->b[12], this->b[13], this->b[14], this->b[15],
 	    this->b[16], this->b[17], this->b[18], this->b[19],
@@ -172,9 +178,9 @@ syscall::sendmsg:entry, syscall::sendmsg_nocancel:entry
 /self->mon && self->mn != 0 && self->ml == 16/
 {
 	this->b = (uint8_t *)copyin(self->mn, 16);
-	printf("SENDMSG t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d addr=%d.%d.%d.%d\n",
+	printf("SENDMSG t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d ph=%d pl=%d addr=%d.%d.%d.%d\n",
 	    walltimestamp, pid, ppid, tid, execname, (int)arg0, this->b[1],
-	    (this->b[2] << 8) | this->b[3],
+	    ((int)this->b[2] << 8) | (int)this->b[3], this->b[2], this->b[3],
 	    this->b[4], this->b[5], this->b[6], this->b[7]);
 	self->sm = 1;
 }
@@ -183,9 +189,9 @@ syscall::sendmsg:entry, syscall::sendmsg_nocancel:entry
 /self->mon && self->mn != 0 && self->ml == 28/
 {
 	this->b = (uint8_t *)copyin(self->mn, 28);
-	printf("SENDMSG t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d addr=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x\n",
+	printf("SENDMSG t=%d pid=%d ppid=%d tid=%d name=%s fd=%d fam=%d port=%d ph=%d pl=%d addr=%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x\n",
 	    walltimestamp, pid, ppid, tid, execname, (int)arg0, this->b[1],
-	    (this->b[2] << 8) | this->b[3],
+	    ((int)this->b[2] << 8) | (int)this->b[3], this->b[2], this->b[3],
 	    this->b[8], this->b[9], this->b[10], this->b[11],
 	    this->b[12], this->b[13], this->b[14], this->b[15],
 	    this->b[16], this->b[17], this->b[18], this->b[19],

@@ -201,11 +201,29 @@ stop_observers() {
   sudo -n pkill -INT -x fs_usage
   sudo -n pkill -INT -x tcpdump
   [ -n "${PS_LOOP:-}" ] && kill "$PS_LOOP" 2>/dev/null
-  sleep 4
+  # Drain: copy only once each observer has exited and flushed (calibration
+  # run 1 copied DTrace's output 4 s after the signal and archived 131 fewer
+  # records than it analysed). A copy made while one still runs is partial,
+  # and observer-drain.txt says so.
+  local name i
+  : > "$EVID/observer-drain.txt"
+  for name in dtrace fs_usage tcpdump; do
+    for i in $(seq 1 60); do pgrep -x "$name" > /dev/null || break; sleep 0.5; done
+    if pgrep -x "$name" > /dev/null; then
+      echo "$name: STILL RUNNING after 30 s - its copy is PARTIAL" >> "$EVID/observer-drain.txt"
+    else
+      echo "$name: exited (drained)" >> "$EVID/observer-drain.txt"
+    fi
+  done
   cp "$RAW/dtrace.out" "$EVID/dtrace.out" 2>/dev/null
   cp "$RAW/dtrace.err" "$EVID/dtrace-stderr.txt" 2>/dev/null
   cp "$RAW/tcpdump.err" "$EVID/tcpdump-stderr.txt" 2>/dev/null
+  cp "$RAW/fs_usage.out" "$EVID/fs_usage.out" 2>/dev/null
   cp "$RAW/fs_usage.err" "$EVID/fs_usage-stderr.txt" 2>/dev/null
+  for name in dtrace.out fs_usage.out; do
+    echo "copied $name: $(grep -c . "$EVID/$name" 2>/dev/null) lines, sha256 $(shasum -a 256 "$EVID/$name" 2>/dev/null | awk '{print $1}')" \
+      >> "$EVID/observer-drain.txt"
+  done
   ls -la "$RAW" > "$EVID/raw-listing.txt" 2>&1
 }
 
