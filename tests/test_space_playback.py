@@ -203,7 +203,8 @@ def test_the_transport_is_bordered_with_a_play_triangle_and_shown_only_when_usab
     w.timeline.select("t0")                          # finished and playable
     pump(rig.qt)
     assert w.playback_controls.isVisible() and w.selected_play_button.isEnabled()
-    assert w.selected_play_button.text() == "\u25b6 Play selected"
+    assert w.selected_play_button.text() == "Play selected"
+    assert not w.selected_play_button.icon().isNull()
     assert w.playback_pause_button.isVisible() and not w.playback_pause_button.isEnabled()
     assert w.playback_stop_button.isVisible() and not w.playback_stop_button.isEnabled()
     names = {b.objectName() for b in (w.selected_play_button, w.playback_pause_button,

@@ -86,7 +86,7 @@ def _format_hz(hz: float) -> str:
 
 
 class SpectrumWidget(QtWidgets.QWidget):
-    """The visible INPUT meter: a live, orange audio-frequency spectrum.
+    """The visible INPUT meter: a live, teal audio-frequency spectrum.
 
     Horizontal axis: audio frequency, log-spaced bands (60 Hz up to the
     lower of 10 kHz and the input's Nyquist frequency), with 100 / 1k / 4k
@@ -249,7 +249,7 @@ class SpectrumWidget(QtWidgets.QWidget):
         # Bars.
         bars = len(self._levels)
         if bars:
-            orange = QtGui.QColor(t["spectrum"])
+            bar_colour = QtGui.QColor(t["spectrum"])
             cap = QtGui.QColor(t["spectrum_peak"])
             step = plot.width() / bars
             gap = 1.0 if step >= 3 else 0.0
@@ -258,7 +258,7 @@ class SpectrumWidget(QtWidgets.QWidget):
                 top = y_for(level)
                 if top < plot.bottom() - 0.5:
                     painter.fillRect(QtCore.QRectF(x, top, step - gap,
-                                                   plot.bottom() - top), orange)
+                                                   plot.bottom() - top), bar_colour)
                 if index < len(self._peaks) and self._peaks[index] > FLOOR_DBFS + 0.5:
                     py = y_for(self._peaks[index])
                     painter.fillRect(QtCore.QRectF(x, py - 1, step - gap, 2), cap)

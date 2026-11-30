@@ -489,7 +489,7 @@ def test_verify_checksums_in_the_window_is_local_in_every_mode(
             assert not window.install_model_button.isEnabled(), "installing stays refused"
         assert verifier.button.isEnabled(), verifier.button.toolTip()
         box = window.whisper_model_box
-        assert "changed since verified" in box.itemText(box.findData(MODEL))
+        assert "changed since verified" in box.itemText(box.findData(MODEL)).lower()
         verifier.fill_menu()
         actions = [a for a in verifier.menu.actions() if MODEL.capitalize() in a.text()]
         assert actions and "changed since verified" in actions[0].text()
@@ -499,7 +499,11 @@ def test_verify_checksums_in_the_window_is_local_in_every_mode(
         assert _wait(qt_app, lambda: verifier.worker is None)
         assert "matches its published checksums" in verifier.panel.status.text()
         assert state(directory) == "verified"
-        assert "verified" in box.itemText(box.findData(MODEL))
+        # Complete files read "Installed"; how they were checked is in the
+        # item's tooltip (Preview 19).
+        index = box.findData(MODEL)
+        assert "Installed" in box.itemText(index)
+        assert "Checksums: verified" in box.model().item(index).toolTip()
         assert hashing and not any(on_gui for on_gui, _t in hashing), "hashed on the GUI thread"
         assert all(active == [] for _g, active in hashing), "registered as a transfer"
         assert dialogs == [] and space == []
@@ -512,7 +516,7 @@ def test_verify_checksums_in_the_window_is_local_in_every_mode(
         assert _wait(qt_app, lambda: verifier.worker is None)
         assert state(directory) == "mismatch"
         assert "config.json mismatch" in verifier.panel.status.text()
-        assert "checksum mismatch" in box.itemText(box.findData(MODEL))
+        assert "checksum mismatch" in box.itemText(box.findData(MODEL)).lower()
         assert dialogs == [] and spies.calls == [] and no_sockets == []
     finally:
         window.close()

@@ -25,7 +25,7 @@ import logging
 import queue
 import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, FrozenSet, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -269,14 +269,21 @@ def list_input_devices() -> List[CoreAudioDevice]:
         return []
 
 
-def _list_input_devices() -> List[CoreAudioDevice]:
+def _list_input_devices(strict: bool = False) -> List[CoreAudioDevice]:
+    """The enumeration itself. *strict*: raise instead of answering "none"
+    when the device list cannot be read, so a caller that must tell "no
+    inputs" from "CoreAudio could not say" can (present_input_uids)."""
     libraries = _libraries()
     if libraries is None:
+        if strict:
+            raise RuntimeError("CoreAudio is not available")
         return []
     core_audio, core_foundation = libraries
     try:
         address = _address(_PROP_DEVICES)
         size = _property_size(core_audio, _SYSTEM_OBJECT, address)
+        if size is None and strict:
+            raise RuntimeError("the device list size could not be read")
         if not size:
             return []
         count = size // ctypes.sizeof(ctypes.c_uint32)
@@ -286,6 +293,8 @@ def _list_input_devices() -> List[CoreAudioDevice]:
             ctypes.c_uint32(_SYSTEM_OBJECT), ctypes.byref(address),
             ctypes.c_uint32(0), None, ctypes.byref(length), ids)
         if status != 0:
+            if strict:
+                raise RuntimeError(f"the device list could not be read ({status})")
             return []
 
         devices: List[CoreAudioDevice] = []
@@ -302,8 +311,31 @@ def _list_input_devices() -> List[CoreAudioDevice]:
                 transport=_transport(core_audio, int(object_id)) or "unknown"))
         return devices
     except Exception as exc:  # noqa: BLE001 - never break the audio path
+        if strict:
+            raise
         log.debug("could not enumerate CoreAudio devices: %s", exc)
         return []
+
+
+def present_input_uids(timeout: Optional[float] = None) -> Optional[FrozenSet[str]]:
+    """The UIDs of the inputs connected right now, or ``None`` when CoreAudio
+    cannot say (not a Mac, the framework will not load, a call failed or
+    blocked).
+
+    Unlike :func:`list_input_devices` this never turns "could not tell" into
+    "nothing is connected": the capture watchdog asks it whether the chosen
+    input is still there, and a HAL that did not answer must not be reported
+    to the operator as a disconnected radio.
+    """
+    if _libraries() is None:
+        return None
+    try:
+        devices = _with_timeout(lambda: _list_input_devices(strict=True),
+                                timeout, what="device presence")
+    except Exception as exc:  # noqa: BLE001 - "cannot tell", never an error
+        log.debug("could not read the connected inputs: %s", exc)
+        return None
+    return frozenset(device.uid for device in devices if device.uid)
 
 
 def input_index() -> Dict[str, CoreAudioDevice]:

@@ -107,6 +107,11 @@ fi
 
 phase "Building the app bundle"
 rm -rf build dist
+# The app icon first: Eric's approved artwork, scaled as supplied, checked by
+# its SHA-256 (packaging/make_icon.sh). The spec refuses to build without it.
+ICON="build/icon/BabelFishR.icns"
+./packaging/make_icon.sh packaging/icon/BabelFishR-1254.png "$ICON" \
+  2>&1 | tee "$REPORT_DIR/app-icon.txt"
 pyinstaller packaging/babelfishr.spec --noconfirm
 
 APP="dist/BabelFishR.app"
@@ -120,7 +125,7 @@ UNINSTALLER="dist/Uninstall BabelFishR.app"
 phase "Verifying the bundle (metadata and a real launch)"
 # Fatal: `set -e` plus a non-zero exit from verify_bundle.sh stops the build.
 # A bundle that cannot start must never reach signing or notarization.
-./packaging/verify_bundle.sh "$APP" 2>&1 | tee "$REPORT_DIR/bundle-verification.txt"
+./packaging/verify_bundle.sh "$APP" "$ICON" 2>&1 | tee "$REPORT_DIR/bundle-verification.txt"
 
 phase "Verifying the uninstaller bundle"
 UNINSTALLER_BIN="$UNINSTALLER/Contents/MacOS/UninstallBabelFishR"

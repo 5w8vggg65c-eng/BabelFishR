@@ -184,7 +184,7 @@ def test_the_widget_falls_flat_when_readings_stop(qt_app):
 
 
 @pytest.mark.parametrize("dark", [True, False])
-def test_the_orange_is_legible_in_both_appearances(dark):
+def test_the_teal_is_legible_in_both_appearances(dark):
     from babelfishr.ui.theme import CONSOLE, DAYLIGHT
 
     t = CONSOLE if dark else DAYLIGHT
@@ -202,7 +202,8 @@ def test_the_orange_is_legible_in_both_appearances(dark):
         assert contrast(t["spectrum"], ground) >= 4.5
         assert contrast(t["spectrum_peak"], ground) >= 4.5
     red, green, blue = (int(t["spectrum"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
-    assert red > green > blue, "the spectrum is orange"
+    assert green > red and blue > red, "the spectrum is teal (Preview 19)"
+    assert t["spectrum"] == t["teal"], "the app's own teal, not a new one"
 
 
 def test_the_input_panel_shows_the_spectrum_and_clears_it(qt_app, app):

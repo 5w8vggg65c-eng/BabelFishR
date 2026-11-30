@@ -16,7 +16,7 @@ physical interface is found again after a replug or a reboot; and if it is
 rather than quietly recording the laptop microphone.
 
 The active input is on screen the whole time it is being used, with a live
-meter beside it - an orange audio-frequency spectrum, with the level column,
+meter beside it - a teal audio-frequency spectrum, with the level column,
 clipping lamp and peak/RMS readout alongside (widgets.SpectrumWidget) -
 because "which device am I actually listening to" is a question the operator
 must never have to go looking for an answer to.
@@ -52,6 +52,14 @@ class InputPanel(QtWidgets.QWidget):
 
     selectionChanged = QtCore.Signal()
 
+    #: Between watches, while the panel is on screen, how often CoreAudio is
+    #: asked whether an input was plugged in or removed (ms). A change
+    #: rebuilds the list (as Rescan does), so an AIOC cable plugged in after
+    #: launch appears, and a saved one that is unplugged says so, without the
+    #: operator having to press anything. Never during a watch: the input in
+    #: use is watched by the capture itself.
+    HOTPLUG_POLL_MS = 2000
+
     def __init__(self, app, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
         self.app = app
@@ -62,6 +70,10 @@ class InputPanel(QtWidgets.QWidget):
         self._mic_gate_control = False
         self._external_gate_override = False
         self._profile_id: Optional[str] = None
+        self._known_inputs = None
+        self._hotplug_timer = QtCore.QTimer(self)
+        self._hotplug_timer.setInterval(self.HOTPLUG_POLL_MS)
+        self._hotplug_timer.timeout.connect(self.poll_inputs)
         self._build()
         self.refresh_devices()
 
@@ -181,6 +193,37 @@ class InputPanel(QtWidgets.QWidget):
         self.alert_label.setWordWrap(True)
         self.alert_label.hide()
         layout.addWidget(self.alert_label)
+
+    # -- hot-plug --------------------------------------------------------
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._known_inputs = None
+        self._hotplug_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hotplug_timer.stop()
+        super().hideEvent(event)
+
+    def poll_inputs(self) -> bool:
+        """Rebuild the list when CoreAudio's connected inputs changed. True
+        when it did. Between watches only; where CoreAudio cannot say
+        (not a Mac, or it did not answer) polling stops and Rescan remains."""
+        if self._monitoring or self._loading:
+            return False
+        from ..audio import coreaudio
+
+        present = coreaudio.present_input_uids(timeout=1.0)
+        if present is None:
+            self._hotplug_timer.stop()
+            return False
+        if self._known_inputs is None:
+            self._known_inputs = present
+            return False
+        if present == self._known_inputs:
+            return False
+        self._known_inputs = present
+        self.refresh_devices()
+        return True
 
     # -- device list -----------------------------------------------------
     def refresh_devices(self) -> None:

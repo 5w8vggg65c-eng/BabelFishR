@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Verify a built BabelFishR.app before it is signed or shipped.
 #
-#   packaging/verify_bundle.sh dist/BabelFishR.app
+#   packaging/verify_bundle.sh dist/BabelFishR.app [EXPECTED.icns]
+#
+# With EXPECTED.icns (build_macos.sh passes the icon it built from the
+# approved artwork) the bundle must name BabelFishR.icns as its icon - the
+# file Finder and the Dock show - and carry exactly that file.
 #
 # Every check here is FATAL. A bundle that cannot start is not a bundle worth
 # signing, and an earlier version let the executable self-test fail through
@@ -13,6 +17,7 @@
 set -euo pipefail
 
 APP="${1:-dist/BabelFishR.app}"
+EXPECTED_ICON="${2:-}"
 FAILURES=0
 
 fail() { echo "FAIL: $*" >&2; FAILURES=$((FAILURES + 1)); }
@@ -42,6 +47,30 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   done
 else
   echo "skip: PlistBuddy unavailable, not checking Info.plist on this host"
+fi
+
+# --- the app icon (Finder and the Dock read CFBundleIconFile) -------------
+if [[ -n "$EXPECTED_ICON" ]]; then
+  ICON_FILE=""
+  if [[ -x /usr/libexec/PlistBuddy ]]; then
+    ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$PLIST" 2>/dev/null || true)"
+  else
+    ICON_FILE="BabelFishR.icns"     # the name the spec gives it
+  fi
+  case "$ICON_FILE" in
+    BabelFishR|BabelFishR.icns) pass "Info.plist names the app icon ($ICON_FILE)" ;;
+    *) fail "Info.plist names '$ICON_FILE' as the icon, not BabelFishR.icns" ;;
+  esac
+  BUNDLED_ICON="$APP/Contents/Resources/BabelFishR.icns"
+  if [[ ! -f "$EXPECTED_ICON" ]]; then
+    fail "the expected icon $EXPECTED_ICON does not exist"
+  elif [[ ! -f "$BUNDLED_ICON" ]]; then
+    fail "the bundle has no $BUNDLED_ICON"
+  elif cmp -s "$EXPECTED_ICON" "$BUNDLED_ICON"; then
+    pass "the bundle carries the approved icon ($(shasum -a 256 "$BUNDLED_ICON" | awk '{print $1}'))"
+  else
+    fail "the bundle's icon differs from $EXPECTED_ICON"
+  fi
 fi
 
 # --- the executable must actually start -----------------------------------

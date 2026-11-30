@@ -25,7 +25,16 @@ import sys
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = pathlib.Path(SPECPATH).parent
-ICON = ROOT / "packaging" / "BabelFishR.icns"
+# Eric's approved artwork, built into an .icns by packaging/make_icon.sh
+# (build_macos.sh runs it first). Required: a build without it would ship the
+# generic placeholder again. Only BabelFishR.app carries it; the uninstaller
+# keeps the generic icon so the two bundles on the disk image never look the
+# same.
+ICON = ROOT / "build" / "icon" / "BabelFishR.icns"
+if not ICON.is_file():
+    raise SystemExit(
+        f"the app icon is missing ({ICON}). Run packaging/make_icon.sh first; "
+        "build_macos.sh does.")
 
 hidden = collect_submodules("babelfishr")
 datas = []
@@ -127,7 +136,7 @@ exe = EXE(
     target_arch=None,          # build natively; arm64 on Apple silicon
     codesign_identity=None,    # see docs/MACOS_PACKAGING.md
     entitlements_file=str(ROOT / "packaging" / "entitlements.plist"),
-    icon=str(ICON) if ICON.exists() else None,
+    icon=str(ICON),
 )
 
 collected = COLLECT(
@@ -138,7 +147,7 @@ collected = COLLECT(
 app = BUNDLE(
     collected,
     name="BabelFishR.app",
-    icon=str(ICON) if ICON.exists() else None,
+    icon=str(ICON),
     bundle_identifier="org.babelfishr.app",
     info_plist={
         "CFBundleName": "BabelFishR",
@@ -202,7 +211,7 @@ uninstaller_exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=str(ROOT / "packaging" / "uninstaller_entitlements.plist"),
-    icon=str(ICON) if ICON.exists() else None,
+    icon=None,                 # the generic icon: never mistaken for the app
 )
 
 uninstaller_collected = COLLECT(
@@ -213,7 +222,7 @@ uninstaller_collected = COLLECT(
 uninstaller_app = BUNDLE(
     uninstaller_collected,
     name="Uninstall BabelFishR.app",
-    icon=str(ICON) if ICON.exists() else None,
+    icon=None,
     bundle_identifier="org.babelfishr.uninstaller",
     info_plist={
         "CFBundleName": "Uninstall BabelFishR",

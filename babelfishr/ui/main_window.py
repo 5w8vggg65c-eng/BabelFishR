@@ -303,6 +303,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 and not getattr(self, "_theming", False)):
             self._apply_theme()
             self._refresh_state_badge()
+            self._apply_transport_icons()
         super().changeEvent(event)
 
     # -- construction ----------------------------------------------------
@@ -872,6 +873,7 @@ class MainWindow(QtWidgets.QMainWindow):
         from ..timefmt import heading, zone_label
 
         time = QtWidgets.QLabel(heading())
+        time.setObjectName("timeHeading")   # yellow, like the times under it
         time.setWordWrap(True)          # "TIME (Kathmandu)" wraps, never clips
         time.setToolTip(f"Times are shown in {zone_label()}")
         time.setFixedWidth(TIME_COLUMN_WIDTH)
@@ -940,10 +942,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playback_forward_button.clicked.connect(
             lambda: self.sequence.skip_forward(5000))
 
+        # Drawn symbols beside the words (transport_icons): play beside Play
+        # selected in every state, pause beside Pause and play beside Resume,
+        # a square beside Stop.
+        from . import transport_icons
+
+        for button in (self.selected_play_button, self.playback_pause_button,
+                       self.playback_stop_button):
+            button.setIconSize(QtCore.QSize(transport_icons.SIZE, transport_icons.SIZE))
+        self._apply_transport_icons()
         # Pause and Stop must stay under the pointer across short recordings.
         for button, longest in ((self.selected_play_button, self.PLAY_SELECTED),
                                 (self.playback_pause_button, "Resume")):
-            button.setMinimumWidth(button.fontMetrics().horizontalAdvance(longest) + 36)
+            button.setMinimumWidth(button.fontMetrics().horizontalAdvance(longest)
+                                   + 36 + transport_icons.SIZE + 6)
         for button in (self.selected_play_button, self.playback_pause_button,
                        self.playback_stop_button, self.playback_rewind_button,
                        self.playback_forward_button):
@@ -981,6 +993,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self._playback_selection_ready = False
         self.timeline.editingChanged.connect(self._on_playback_editing_changed)
         return panel
+
+    def _apply_transport_icons(self) -> None:
+        """(Re)draw the transport symbols in the current appearance's text
+        colour; the button's own state picks the symbol."""
+        from . import theme, transport_icons
+
+        if not hasattr(self, "playback_stop_button"):
+            return
+        t = theme.tokens(self)
+        self._transport_icons = {
+            kind: transport_icons.transport_icon(kind, t["text"], t["disabled_text"])
+            for kind in transport_icons.KINDS}
+        self.selected_play_button.setIcon(self._transport_icons[transport_icons.PLAY])
+        self.playback_stop_button.setIcon(self._transport_icons[transport_icons.STOP])
+        self._set_pause_icon()
+
+    def _set_pause_icon(self) -> None:
+        """Pause beside "Pause", play beside "Resume"."""
+        from . import transport_icons
+
+        icons = getattr(self, "_transport_icons", None)
+        if not icons:
+            return
+        kind = (transport_icons.PLAY if self.playback_pause_button.text() == "Resume"
+                else transport_icons.PAUSE)
+        self.playback_pause_button.setIcon(icons[kind])
+        self.playback_pause_button.setProperty("symbol", kind)
 
     def _on_playback_editing_changed(self, tx_id) -> None:
         if tx_id is not None:
@@ -1246,6 +1285,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playback_pause_button.setEnabled(active and controller.controllable)
         held = bool(sequence and sequence.paused_between_clips)
         self.playback_pause_button.setText("Resume" if state == PAUSED or held else "Pause")
+        self._set_pause_icon()
         can_seek = bool(owner and state in (PLAYING, PAUSED) and controller.controllable)
         for button in (self.playback_rewind_button, self.playback_forward_button):
             button.setEnabled(can_seek)
@@ -1266,11 +1306,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
             when = clock(tx.started_at) if tx is not None else ""
             verb = "Paused" if state == PAUSED else "Playing"
-            more = (" \u00b7 continues with newer transmissions"
-                    if sequence is not None and sequence.active else "")
+            # Playback still continues with the newer transmissions of the
+            # Session (playback_sequence); the line no longer says so.
             outside = (" \u00b7 shown here while it plays (not in this view)"
                        if getattr(self, "_transient_card", None) == owner else "")
-            text = f"{verb} {when}{more}{outside}"
+            text = f"{verb} {when}{outside}"
         else:
             text = ""
         self.playback_line.setText(text)
@@ -3227,11 +3267,14 @@ class MainWindow(QtWidgets.QMainWindow):
             # Prepared, but the smoke tests did not run in this check (a
             # quick check after a model, input or language change). This is
             # a finished result: it used to read "Checking" - for good, since
-            # nothing else was coming. "Not tested" is not "unavailable".
-            text, tone = "\u25d1 Installed, not tested", "working"
+            # nothing else was coming - and then "Installed, not tested",
+            # which stayed up after playback and Retry (Preview 19). The
+            # files are complete, so it says Installed; "Ready" still needs
+            # the smoke tests, and the description says they did not run.
+            text, tone = "\u2713 Installed", "ok"
             detail = ("Installed: the speech model and language packs are "
-                      "present but were not test-run in this check. Click to "
-                      "run the full check.")
+                      "complete on this computer. They were not test-run in "
+                      "this check; click to run the full check.")
         elif report.can_record:
             # "Partly ready", not "Record only". The badge describes what is
             # installed and working; Record Only is an operating mode the
@@ -4080,18 +4123,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.selected_range.setText(
             f"{span(tx.started_at, tx.ended_at)}  ({float(tx.duration or 0.0):.1f} s)")
         # One action per situation: Pause/Resume belongs to the bar's own
-        # button. When the chosen row is the recording already playing (or
-        # paused), Play says so and does nothing; any other playable row
-        # can be started from here.
+        # button. The button always reads "Play selected" beside its play
+        # symbol; when the chosen row is the recording already playing (or
+        # paused) it is disabled - the line above it says Playing or Paused -
+        # and any other playable row can be started from here.
         current = self._original_state(tx)
-        if current == "playing":
-            self.selected_play_button.setText("Now playing")
-            self.selected_play_button.setEnabled(False)
-        elif current == "paused":
-            self.selected_play_button.setText("Paused")
+        self.selected_play_button.setText(self.PLAY_SELECTED)
+        if current in ("playing", "paused"):
             self.selected_play_button.setEnabled(False)
         else:
-            self.selected_play_button.setText(self.PLAY_SELECTED)
             self.selected_play_button.setEnabled(self._playback_selection_ready)
         blocked = self.selected_bookmark_button.blockSignals(True)
         self.selected_bookmark_button.setChecked(bool(tx.bookmarked))
@@ -4112,7 +4152,9 @@ class MainWindow(QtWidgets.QMainWindow):
             hint = ""
         self.selected_hint.setText(hint)
 
-    PLAY_SELECTED = "\u25b6 Play selected"
+    #: The words only: the play symbol beside them is drawn (transport_icons),
+    #: so it shows the same on every Mac, active or standing by.
+    PLAY_SELECTED = "Play selected"
 
     def _play_selected(self) -> None:
         from .timeline import original_present

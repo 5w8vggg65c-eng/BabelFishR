@@ -21,6 +21,8 @@ import numpy as np
 
 from ..dsp.filters import dbfs, rms
 from ..models import GAP_DRIVER_OVERFLOW, CaptureGap, utcnow
+from . import coreaudio
+from . import devices as _backend
 from .devices import (AmbiguousInputDevice, AudioBackendUnavailable,
                       AudioDevice, DeviceIdentity, InputDeviceMissing,
                       find_device, resolve_input)
@@ -205,7 +207,20 @@ class LiveAudioSource(AudioSource):
     USB audio interfaces get unplugged, and a monitoring session should survive
     it: the stream is torn down, retried on a backoff, and the operator is told
     through ``on_status`` rather than the application simply going quiet.
+
+    The input counts as lost when PortAudio says the stream stopped, when the
+    device stops calling back for :attr:`stall_seconds`, or when CoreAudio no
+    longer lists the chosen device. A quiet input is not lost: with the
+    squelch closed the device keeps calling back (with quiet samples), and
+    that is what is watched - never the level.
     """
+
+    #: How often the watchdog looks at the input (seconds).
+    watch_interval = 1.0
+    #: No device callback for this long means the input stopped delivering
+    #: audio (a USB device unplugged mid-stream can leave PortAudio's stream
+    #: "active" with its callbacks simply stopped). At least ten blocks.
+    stall_seconds = 2.5
 
     def __init__(self, device: Optional[str] = None, sample_rate: int = 48_000,
                  block_size: int = 2048, channels: int = 1,
@@ -273,6 +288,16 @@ class LiveAudioSource(AudioSource):
         #: when the last such record was made (monotonic).
         self._overflows_taken = 0
         self._overflow_taken_at: Optional[float] = None
+        #: When the device last called back (monotonic); set when a stream
+        #: opens. Written by the callback, read by the watchdog.
+        self._last_callback = 0.0
+        #: PortAudio streams this source opened and has not yet closed, by
+        #: id: each is counted with devices.note_stream_opened until its
+        #: close succeeds, so PortAudio is never re-initialised under a
+        #: live handle. A stream whose close failed waits here to be closed
+        #: again (_retry_unreleased).
+        self._counted: set = set()
+        self._unreleased: list = []
 
     # -- lifecycle -------------------------------------------------------
     def start(self) -> None:
@@ -348,15 +373,28 @@ class LiveAudioSource(AudioSource):
         import sounddevice as sd  # type: ignore
 
         assert self.device is not None
-        self._stream = sd.InputStream(
-            device=self.device.index,
-            channels=min(self.channels, self.device.max_input_channels),
-            samplerate=self.sample_rate,
-            blocksize=self.block_size,
-            dtype="float32",
-            callback=self._callback,
-        )
-        self._stream.start()
+        # Under the backend lock and counted, so PortAudio's device list is
+        # never re-read underneath an open stream (devices.refresh_backend).
+        # Input only: nothing here ever opens an output.
+        with _backend.backend_lock():
+            stream = sd.InputStream(
+                device=self.device.index,
+                channels=min(self.channels, self.device.max_input_channels),
+                samplerate=self.sample_rate,
+                blocksize=self.block_size,
+                dtype="float32",
+                callback=self._callback,
+            )
+            # From here a PortAudio handle exists: counted until it closes.
+            _backend.note_stream_opened()
+            self._counted.add(id(stream))
+            self._last_callback = time.monotonic()
+            try:
+                stream.start()
+            except Exception:
+                self._release(stream)
+                raise
+            self._stream = stream
         self._notify("connected", f"capturing from {self.device.name}")
 
     def _callback(self, indata, frames, time_info, status) -> None:
@@ -365,6 +403,7 @@ class LiveAudioSource(AudioSource):
         No file or store I/O, no logging, no status callback here: a status
         flag is only counted (read() reports it), and an overflow is only
         counted (read() locates the gap, the capture thread records it)."""
+        self._last_callback = time.monotonic()
         if status:
             if getattr(status, "input_overflow", False):
                 self.overflow_count += 1
@@ -407,40 +446,114 @@ class LiveAudioSource(AudioSource):
         with self._intake_lock:
             self._intake_open = False
 
-    def _watch(self) -> None:  # pragma: no cover - needs real hardware
-        """Reopen the stream if the device goes away mid-session."""
+    def _input_lost(self) -> str:
+        """Why the open input is not delivering audio, or "" while it is.
+
+        Callbacks and presence only. Silence is not a reason: a quiet input
+        keeps calling back and stays connected."""
+        stream = self._stream
+        if stream is None or not getattr(stream, "active", False):
+            return "input device stopped"
+        stalled = time.monotonic() - self._last_callback
+        limit = max(self.stall_seconds,
+                    10.0 * self.block_size / float(self.sample_rate or 1))
+        if stalled > limit:
+            return f"no audio callbacks from the device for {stalled:.1f} s"
+        uid = self.identity.uid if self.identity is not None else ""
+        if uid:
+            present = coreaudio.present_input_uids()
+            # None is "CoreAudio could not say": not a disconnection.
+            if present is not None and uid not in present:
+                return "the device is no longer connected"
+        return ""
+
+    def _reanchor_time(self) -> None:
+        """After a reconnection the sample count no longer measures wall
+        time (nothing was counted while the input was gone), so the next
+        block is stamped with the time it actually arrives. The detector
+        sees that jump as a break in the stream and closes what was open
+        there; the connection log says when the input was away."""
+        self._start_time = utcnow() - _dt.timedelta(
+            seconds=self._samples_seen / float(self.sample_rate))
+
+    def _watch(self) -> None:
+        """Reopen the stream if the device goes away mid-session: only that
+        same device, never another in its place."""
         backoff = 1.0
-        while not self._stop_event.wait(1.0):
-            stream = self._stream
-            if stream is not None and getattr(stream, "active", False):
-                backoff = 1.0
-                continue
-            self._notify("disconnected",
-                         "input device stopped; attempting to reconnect")
+        lost = False
+        rescan = False
+        while not self._stop_event.wait(self.watch_interval):
+            if not lost:
+                reason = self._input_lost()
+                if not reason:
+                    continue
+                lost = True
+                self._notify("disconnected",
+                             f"{reason}; waiting for this same device")
             try:
                 self._close_stream()
-                # Only ever the same device. resolve_identity returns nothing
-                # rather than something else, so a missing radio interface
-                # keeps the session silent instead of quietly switching to the
-                # laptop microphone.
+                self._retry_unreleased()
+                if rescan:
+                    # The previous attempt failed with the device listed: the
+                    # entry PortAudio holds for it may be stale.
+                    _backend.refresh_backend(force=True)
+                # Only ever the same device. resolve_input matches the saved
+                # identity and returns nothing rather than something else, so
+                # a missing radio interface keeps the session silent instead
+                # of quietly switching to the laptop microphone. Listing
+                # re-reads PortAudio's devices when CoreAudio's changed.
                 self.device = self._resolve_device()
+                self._reanchor_time()
                 self._open_stream()
                 self._notify("reconnected", f"resumed on {self.device.name}")
+                lost = rescan = False
                 backoff = 1.0
             except Exception as exc:  # noqa: BLE001
                 self._notify("reconnect-failed", str(exc))
-                self._stop_event.wait(backoff)
+                rescan = not isinstance(exc, (InputDeviceMissing,
+                                              AmbiguousInputDevice))
+                if self._stop_event.wait(backoff):
+                    break
                 backoff = min(backoff * 2, 30.0)
 
     def _close_stream(self) -> None:
         stream, self._stream = self._stream, None
         if stream is None:
             return
-        try:
-            stream.stop()
-            stream.close()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("error closing stream: %s", exc)
+        self._release(stream)
+
+    def _release(self, stream) -> bool:
+        """Stop and close one stream; True once its handle is released.
+
+        Close is attempted even when stop fails (an unplugged device often
+        fails the stop). The stream stops counting as open - which is what
+        allows PortAudio's device list to be re-read - only when close
+        succeeds; a stream that would not close stays counted and is closed
+        again later (_retry_unreleased)."""
+        with _backend.backend_lock():
+            try:
+                stream.stop()
+            except Exception as exc:  # noqa: BLE001 - close regardless
+                log.debug("error stopping stream: %s", exc)
+            try:
+                stream.close()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("the input stream could not be closed (%s); the "
+                            "device list is not re-read while it is open", exc)
+                if stream not in self._unreleased:
+                    self._unreleased.append(stream)
+                return False
+            if stream in self._unreleased:
+                self._unreleased.remove(stream)
+            if id(stream) in self._counted:
+                self._counted.discard(id(stream))
+                _backend.note_stream_closed()
+            return True
+
+    def _retry_unreleased(self) -> None:
+        """Close again any stream whose close failed before."""
+        for stream in list(self._unreleased):
+            self._release(stream)
 
     def stop(self) -> None:
         self.close_intake()            # idempotent; already closed at Stop
@@ -450,6 +563,7 @@ class LiveAudioSource(AudioSource):
         if self._watchdog is not None:
             self._watchdog.join(timeout=2.0)
             self._watchdog = None
+        self._retry_unreleased()
         self._notify("stopped", "capture stopped")
 
     @property

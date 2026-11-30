@@ -340,6 +340,92 @@ def backend_available() -> bool:
     return _sounddevice() is not None
 
 
+# --- PortAudio's device list -------------------------------------------
+#
+# PortAudio reads the list of devices once, when it is initialised, and never
+# again. On a Mac that meant a USB input plugged in after launch - the AIOC
+# cable, a radio interface - never appeared, not even after Rescan, and one
+# that was unplugged and plugged back in could not be reopened: PortAudio
+# still held the entry for the device that had gone, and a returning USB
+# device is a new CoreAudio object. CoreAudio itself is always current, so
+# its set of connected inputs decides when PortAudio must read its list
+# again.
+#
+# Re-reading means terminating and re-initialising PortAudio, which is only
+# safe while no stream is open: every stream this application opens is
+# counted (note_stream_opened / note_stream_closed, in LiveAudioSource), and
+# opening, closing, listing and re-reading all happen under one lock. While
+# a stream is open the list is left as it is; it is re-read once the stream
+# closes - which is exactly when a lost input is being looked for again.
+
+_BACKEND_LOCK = threading.RLock()
+_open_streams = 0
+#: CoreAudio's connected input UIDs when PortAudio last read its list; None
+#: until the first listing, so the first listing reads it afresh.
+_backend_inputs: Optional[frozenset] = None
+
+
+def backend_lock() -> "threading.RLock":
+    """Held while a stream is opened or closed and while the list is read."""
+    return _BACKEND_LOCK
+
+
+def note_stream_opened() -> None:
+    global _open_streams
+    with _BACKEND_LOCK:
+        _open_streams += 1
+
+
+def note_stream_closed() -> None:
+    global _open_streams
+    with _BACKEND_LOCK:
+        _open_streams = max(0, _open_streams - 1)
+
+
+def open_streams() -> int:
+    with _BACKEND_LOCK:
+        return _open_streams
+
+
+def refresh_backend(force: bool = False) -> bool:
+    """Make PortAudio read its device list again if the connected inputs
+    changed since it last did (or always, with *force*). True when it did.
+
+    Never while a stream is open, and never on a guess: when CoreAudio
+    cannot say what is connected the list is only re-read on *force*.
+    """
+    global _backend_inputs
+    sd = _sounddevice()
+    if sd is None:
+        return False
+    terminate = getattr(sd, "_terminate", None)
+    initialize = getattr(sd, "_initialize", None)
+    if not (callable(terminate) and callable(initialize)):
+        return False
+    present = coreaudio.present_input_uids()
+    with _BACKEND_LOCK:
+        if _open_streams:
+            return False
+        if not force and (present is None or present == _backend_inputs):
+            return False
+        try:
+            terminate()
+        except Exception as exc:  # noqa: BLE001 - e.g. not initialised: go on
+            log.warning("could not release the audio device list: %s", exc)
+        try:
+            initialize()
+        except Exception as exc:  # noqa: BLE001
+            # Nothing can be listed or opened until this succeeds; the next
+            # listing tries again (force: PortAudio is not initialised).
+            log.warning("could not read the audio device list again: %s", exc)
+            _backend_inputs = None
+            return False
+        _backend_inputs = present
+        log.info("audio device list read again (%s)",
+                 "requested" if force else "connected inputs changed")
+        return True
+
+
 def backend_status() -> str:
     sd = _sounddevice()
     if sd is None:
@@ -361,13 +447,17 @@ def list_input_devices() -> List[AudioDevice]:
     sd = _sounddevice()
     if sd is None:
         return []
+    # An input plugged in, unplugged or replugged since PortAudio last looked
+    # is only listed correctly once PortAudio has read its list again.
+    refresh_backend()
     try:
-        raw = sd.query_devices()
-        host_apis = sd.query_hostapis()
-        try:
-            default_input = sd.default.device[0]
-        except Exception:  # noqa: BLE001
-            default_input = None
+        with _BACKEND_LOCK:
+            raw = sd.query_devices()
+            host_apis = sd.query_hostapis()
+            try:
+                default_input = sd.default.device[0]
+            except Exception:  # noqa: BLE001
+                default_input = None
     except Exception as exc:  # noqa: BLE001
         log.warning("could not query audio devices: %s", exc)
         return []
@@ -521,7 +611,8 @@ def default_input_device() -> Optional[AudioDevice]:
 __all__ = [
     "AmbiguousInputDevice", "AudioBackendUnavailable", "AudioDevice",
     "DeviceIdentity", "DeviceMatch", "InputDeviceMissing", "InputNotSelected",
-    "InputResolution", "backend_available", "backend_status",
+    "InputResolution", "backend_available", "backend_lock", "backend_status",
     "default_input_device", "find_device", "list_input_devices",
-    "resolve_identity", "resolve_input", "unique_labels",
+    "note_stream_closed", "note_stream_opened", "open_streams",
+    "refresh_backend", "resolve_identity", "resolve_input", "unique_labels",
 ]

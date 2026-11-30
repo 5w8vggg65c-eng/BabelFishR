@@ -37,8 +37,14 @@ class WhisperModelPicker(QtWidgets.QComboBox):
                         checked, why = integrity_state(directory, name)
                         if (name == current and self.app.config.asr.model_path):
                             checked, why = Integrity.UNPINNED, "custom folder"
-                        status += ", " + STATE_WORDS.get(checked, "unverified")
-                        detail += f"\n{why}"
+                        # Complete files read "Installed" - not "Installed,
+                        # not tested" - whatever has or has not been played,
+                        # translated or checked since. Only a checksum that
+                        # no longer matches changes the word; how the files
+                        # were last checked is in the tooltip.
+                        status = FAILED_WORDS.get(checked, status)
+                        detail += (f"\nChecksums: "
+                                   f"{STATE_WORDS.get(checked, 'unverified')} ({why})")
                 except OSError as exc:
                     state, status, detail = None, "Unavailable", str(exc)
                 label = name.replace("-", " ").capitalize()
@@ -73,6 +79,11 @@ from .download_panel import DownloadProgressPanel  # noqa: E402
 STATE_WORDS = {Integrity.VERIFIED: "verified", Integrity.UNVERIFIED: "unverified",
                Integrity.CHANGED: "changed since verified",
                Integrity.MISMATCH: "checksum mismatch"}
+
+#: The picker's word for complete files whose checksums no longer match;
+#: every other complete model reads "Installed".
+FAILED_WORDS = {Integrity.CHANGED: "Changed since verified",
+                Integrity.MISMATCH: "Checksum mismatch"}
 
 
 class VerifyProgressPanel(DownloadProgressPanel):

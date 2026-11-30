@@ -506,9 +506,11 @@ def test_readiness_wording_does_not_alter_readiness_decisions(qt_app, config,
         (_ready_report(), "Ready", dict(field_ready=True)),
         # A finished check whose smoke tests did not run: a settled result.
         # It used to read "Checking" - for good, since nothing else was
-        # coming (the director's baseline reproduction on dee017b).
-        (_untested_report(), "Installed, not tested", dict(field_ready=False,
-                                                           field_ready_unknown=True)),
+        # coming (the director's baseline reproduction on dee017b) - and
+        # then "Installed, not tested" (Preview 19: complete files read
+        # Installed; the description says the smoke tests did not run).
+        (_untested_report(), "Installed", dict(field_ready=False,
+                                               field_ready_unknown=True)),
         (_partly_ready_report(), "Partly ready", dict(field_ready=False,
                                                       can_record=True)),
     ]
@@ -521,6 +523,9 @@ def test_readiness_wording_does_not_alter_readiness_decisions(qt_app, config,
         window._render_readiness(report)
         assert expected in window.ready_badge.text(), (
             report.to_dict(), window.ready_badge.text())
+        assert "not tested" not in window.ready_badge.text()
+        if expected == "Installed":
+            assert "Ready" not in window.ready_badge.text(), "installed is not ready"
         assert "Checking" not in window.ready_badge.text(), \
             "a completed report is displayed as still checking"
         for key, value in facts.items():

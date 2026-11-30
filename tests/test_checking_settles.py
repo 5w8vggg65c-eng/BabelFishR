@@ -67,7 +67,10 @@ def test_a_finished_quick_check_settles_instead_of_checking(qt_app, window):
     assert "Checking" in window.ready_badge.text()          # while it runs
     window.jobs.finish(-1, untested_report())
     assert "Checking" not in window.ready_badge.text()
-    assert window.ready_badge.text() == "◑ Installed, not tested"
+    # Preview 19: complete files read Installed (Eric saw "Installed, not
+    # tested" stay up); "Ready" still needs the smoke tests.
+    assert window.ready_badge.text() == "\u2713 Installed"
+    assert "not tested" not in window.ready_badge.text()
     assert "not test-run" in window.ready_badge.accessibleDescription()
 
 

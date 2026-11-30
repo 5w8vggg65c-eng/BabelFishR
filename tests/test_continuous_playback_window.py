@@ -153,7 +153,9 @@ def test_play_continues_upwards_through_the_session_and_ends_at_the_newest(rig):
     rig.play("t0")
     pump(rig.qt)
     assert rig.loads() == [rig.path("t0")]
-    assert "continues with newer" in w.playback_line.text()
+    # Preview 19: the line no longer says it continues - it still does.
+    assert w.playback_line.text().startswith("Playing")
+    assert "continues with newer" not in w.playback_line.text()
     rig.finish()
     # Skipped: the removed-from-view one, the missing file and Session B.
     assert rig.loads()[-1] == rig.path("t3")
@@ -375,19 +377,23 @@ def test_the_bar_is_named_and_offers_one_pause_and_a_startable_new_row(rig):
     w.timeline.select("t0")
     w.selected_play_button.click()
     pump(rig.qt)
-    # The current recording is selected: Play is not a second Pause.
-    assert w.selected_play_button.text() == "Now playing"
+    # The current recording is selected: Play is not a second Pause. It keeps
+    # its words and its play symbol, disabled (Preview 19).
+    assert w.selected_play_button.text() == "Play selected"
+    assert not w.selected_play_button.icon().isNull()
     assert not w.selected_play_button.isEnabled()
     pauses = [b for b in w.selected_panel.findChildren(QtWidgets.QPushButton)
               if b.isEnabled() and b.text() in ("Pause", "Resume")]
     assert pauses == [w.playback_pause_button]
     w.playback_pause_button.click()
     pump(rig.qt)
-    assert w.selected_play_button.text() == "Paused"
+    assert w.selected_play_button.text() == "Play selected"
+    assert not w.selected_play_button.isEnabled()
     assert w.playback_pause_button.text() == "Resume"
+    assert w.playback_pause_button.property("symbol") == "play"
     # Another playable row is still startable from the bar.
     w.timeline.select("t3")
-    assert w.selected_play_button.text() == "\u25b6 Play selected"
+    assert w.selected_play_button.text() == "Play selected"
     assert w.selected_play_button.isEnabled()
     w.selected_play_button.click()
     pump(rig.qt)

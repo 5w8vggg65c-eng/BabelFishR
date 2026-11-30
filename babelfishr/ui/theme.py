@@ -15,6 +15,11 @@ The window still follows the operator's system appearance:
   legibility; the teal band, turquoise selection and amber review marker keep
   their meaning.
 
+Preview 19 (Eric's request): message times and the TIME heading are yellow;
+the SESSIONS, INPUT and LOCAL ENGINES headings and the live INPUT spectrum
+(the incoming audio, left pane) use the app's existing teal. In daylight the
+yellow is a deep yellow and the teal the band's own, so both stay readable.
+
 Status is carried by a word as well as a colour. No web fonts: the platform's
 own monospace face (Menlo on macOS) with a system fixed-pitch fallback.
 """
@@ -47,9 +52,14 @@ CONSOLE = {
     "disabled_text": "#7A898E",
     "statusbar": "#131B1E",
     "selected_bg": "#11282C",      # a faint turquoise tint, not a fill
-    # The live INPUT spectrum: orange bars, a paler cap for the held peak.
-    "spectrum": "#FF9F43",         # 9.1:1 on the pane
-    "spectrum_peak": "#FFD08A",
+    # The app's teal (the accent): section headings and the live INPUT
+    # spectrum, whose held peak is a paler cap of the same teal.
+    "teal": ACCENT_DARK,           # 9.6:1 on the pane
+    "spectrum": ACCENT_DARK,
+    "spectrum_peak": "#A6EEF0",
+    # Message times and the TIME heading: yellow, distinct from the amber
+    # review/warning colour (#EFC062), so a time never reads as a warning.
+    "timestamp": "#FFD84A",        # 13:1 on the pane
 }
 
 DAYLIGHT = {
@@ -68,8 +78,12 @@ DAYLIGHT = {
     "disabled_text": "#6B7A80",
     "statusbar": "#E9EDEE",
     "selected_bg": "#DCF1F2",
-    "spectrum": "#B34E00",         # 4.8:1 on the window: a burnt orange
-    "spectrum_peak": "#7A3500",
+    # Turquoise is too light on a light ground: the band's own teal here.
+    "teal": "#1F6F78",             # 5.5:1 on the window
+    "spectrum": "#1F6F78",
+    "spectrum_peak": "#0E4C53",
+    # A deep yellow: a bright one cannot be read on a light ground.
+    "timestamp": "#7A6200",        # 5.4:1 on the window
 }
 
 #: Status colours. Every use is paired with a text label or symbol.
@@ -307,6 +321,11 @@ QMenu::item:disabled {{ color: {t['disabled_text']}; }}
 #columnHeader QLabel {{ background: transparent; font-size: 13px; }}
 #sectionHeaderRow {{ background: {t['surface_raised']}; }}
 #sectionHeaderRow #sectionHeader {{ background: transparent; }}
+/* SESSIONS, INPUT and LOCAL ENGINES: the app's teal. */
+#sectionHeader {{ color: {t['teal']}; }}
+/* The TIME heading (with its zone, e.g. TIME (UTC-07:00)): yellow, like the
+   times under it. */
+#columnHeader #timeHeading {{ color: {t['timestamp']}; }}
 #sectionArrow, #sidebarArrow {{ border: 1px solid transparent; padding: 2px;
     background: transparent; min-width: 14px; min-height: 14px; }}
 #sectionArrow:hover, #sectionArrow:focus, #sidebarArrow:hover, #sidebarArrow:focus {{
@@ -368,7 +387,7 @@ QMenu::item:disabled {{ color: {t['disabled_text']}; }}
 #transcriptBox[held="held"] #boxCaption,
 #transcriptBox[held="check"] #boxCaption {{ color: {t['warning']}; }}
 
-#timeCell {{ font-size: 14px; }}
+#timeCell {{ font-size: 14px; color: {t['timestamp']}; }}
 #bubbleHeader {{ color: {t['text_muted']}; font-size: 11px; }}
 #originalText {{ color: {t['text']}; font-size: 14px; background: transparent; }}
 #translatedText {{ color: {t['text']}; font-size: 14px; background: transparent; }}
